@@ -298,14 +298,21 @@ namespace Muse
 
         void ShowStatus(string text, int ms)
         {
-            _statusSeq++;
-            int seq = _statusSeq;
+            int seq = System.Threading.Interlocked.Increment(ref _statusSeq);
             Ui(delegate { _statusLabel.Text = text; });
             if (ms > 0)
             {
-                App.OneShot(ms, delegate
+                // 清理定时器必须建在 UI 线程：WinForms Timer 靠消息泵驱动，
+                // 后台线程（CheckNodes/PollLine/GuardTick/CacheCheck 的 Task.Run）
+                // 没有消息泵，建在那里的 Timer 永远不 Tick，消息就一直赖着不消失。
+                // 用 Ui() 把建 Timer 这一步也抛回 UI 线程；Ui() 按调用顺序排队，
+                // 所以先设文字、后建 Timer，顺序不会乱。
+                Ui(delegate
                 {
-                    Ui(delegate { if (_statusSeq == seq) _statusLabel.Text = ""; });
+                    App.OneShot(ms, delegate
+                    {
+                        Ui(delegate { if (_statusSeq == seq) _statusLabel.Text = ""; });
+                    });
                 });
             }
         }
