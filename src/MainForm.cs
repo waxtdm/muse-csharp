@@ -42,6 +42,7 @@ namespace Muse
         Panel _host;
         StatusStrip _status;
         ToolStripStatusLabel _statusLabel, _lineLabel, _speedLabel, _clockLabel, _dlLabel;
+        int _statusSeq;   // 状态栏消息序号：新消息到时，旧消息的定时清理不再生效
         ToolStripProgressBar _dlBar;
         System.Windows.Forms.Timer _clockTimer, _nodeTimer, _lineTimer, _guardTimer, _spaceTimer, _cacheTimer;
         bool _loadPromptDone = false;
@@ -297,7 +298,16 @@ namespace Muse
 
         void ShowStatus(string text, int ms)
         {
+            _statusSeq++;
+            int seq = _statusSeq;
             Ui(delegate { _statusLabel.Text = text; });
+            if (ms > 0)
+            {
+                App.OneShot(ms, delegate
+                {
+                    Ui(delegate { if (_statusSeq == seq) _statusLabel.Text = ""; });
+                });
+            }
         }
 
         void SetLine(string text)

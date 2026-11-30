@@ -6,6 +6,8 @@ using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using System.IO.Compression;
 
 namespace MuseSetup
 {
@@ -211,7 +213,7 @@ namespace MuseSetup
                     else if (method == 8)
                     {
                         using (MemoryStream ms = new MemoryStream(buf, dataOff, csize))
-                        using (System.IO.Compression.DeflateStream ds = new System.IO.Compression.DeflateStream(ms, System.IO.Compression.CompressionMode.Decompress))
+                        using (DeflateStream ds = new DeflateStream(ms, CompressionMode.Decompress))
                         {
                             ds.CopyTo(f);
                         }
@@ -248,8 +250,8 @@ namespace MuseSetup
             }
             finally
             {
-                try { System.Runtime.InteropServices.Marshal.ReleaseComObject(link); } catch { }
-                try { System.Runtime.InteropServices.Marshal.ReleaseComObject(shell); } catch { }
+                try { Marshal.ReleaseComObject(link); } catch { }
+                try { Marshal.ReleaseComObject(shell); } catch { }
             }
         }
 
