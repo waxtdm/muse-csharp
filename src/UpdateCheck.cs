@@ -44,10 +44,13 @@ namespace Muse
             return list.ToArray();
         }
 
+        // 检查更新 URL 后面挂时间戳：GitHub raw 的 CDN 按 URL 缓存，同一 URL 会命中旧版本；
+        // 每次检查都换一个唯一的查询串，绕过缓存（v21、v25 两次都被旧缓存坑过）。
         public static JObject FetchVersion()
         {
-            string json = ProxyCore.FetchViaProxies(App.UpdateUrl, "Muse-Updater", 15, ProxyCandidates(),
-                delegate (HttpClient c) { return c.GetStringAsync(App.UpdateUrl).GetAwaiter().GetResult(); });
+            string url = App.UpdateUrl + "?t=" + DateTime.UtcNow.Ticks.ToString();
+            string json = ProxyCore.FetchViaProxies(url, "Muse-Updater", 15, ProxyCandidates(),
+                delegate (HttpClient c) { return c.GetStringAsync(url).GetAwaiter().GetResult(); });
             return JObject.Parse(json);
         }
 
