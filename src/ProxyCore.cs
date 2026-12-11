@@ -230,30 +230,40 @@ namespace Muse
         }
 
         // ---- 核心 HTTP API（http://127.0.0.1:19090，Bearer 鉴权）----
+        // 控制口只走本机回环、secret 进程内不变：一个静态 HttpClient 复用连接，
+        // 不再每次调用新建（PollLine 每 5 秒 2 次、CheckNodes、GuardTick 高频调用，
+        // 原来每次新建都会留一个 TIME_WAIT 短连接）。HttpClient 线程安全，可多线程共用。
+        static HttpClient _coreClient;
+        static HttpClient CoreClient()
+        {
+            if (_coreClient != null) return _coreClient;
+            var c = new HttpClient();
+            c.Timeout = TimeSpan.FromSeconds(8);
+            c.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + App.CoreSecret);
+            _coreClient = c;
+            return c;
+        }
+
         public static JToken CoreApi(string path, string method = "GET", JToken payload = null)
         {
-            using (var c = new HttpClient())
+            HttpClient c = CoreClient();
+            string url = "http://127.0.0.1:" + App.CtrlPort + path;
+            HttpResponseMessage resp;
+            if (method == "GET")
             {
-                c.Timeout = TimeSpan.FromSeconds(8);
-                c.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + App.CoreSecret);
-                string url = "http://127.0.0.1:" + App.CtrlPort + path;
-                HttpResponseMessage resp;
-                if (method == "GET")
-                {
-                    resp = c.GetAsync(url).GetAwaiter().GetResult();
-                }
-                else
-                {
-                    string body = payload == null ? "" : payload.ToString(Newtonsoft.Json.Formatting.None);
-                    var content = new StringContent(body, Encoding.UTF8, "application/json");
-                    if (method == "PUT") resp = c.PutAsync(url, content).GetAwaiter().GetResult();
-                    else if (method == "POST") resp = c.PostAsync(url, content).GetAwaiter().GetResult();
-                    else resp = c.GetAsync(url).GetAwaiter().GetResult();
-                }
-                string text = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                if (string.IsNullOrWhiteSpace(text)) return new JObject();
-                return JToken.Parse(text);
+                resp = c.GetAsync(url).GetAwaiter().GetResult();
             }
+            else
+            {
+                string body = payload == null ? "" : payload.ToString(Newtonsoft.Json.Formatting.None);
+                var content = new StringContent(body, Encoding.UTF8, "application/json");
+                if (method == "PUT") resp = c.PutAsync(url, content).GetAwaiter().GetResult();
+                else if (method == "POST") resp = c.PostAsync(url, content).GetAwaiter().GetResult();
+                else resp = c.GetAsync(url).GetAwaiter().GetResult();
+            }
+            string text = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            if (string.IsNullOrWhiteSpace(text)) return new JObject();
+            return JToken.Parse(text);
         }
 
         public static bool CoreAlive()

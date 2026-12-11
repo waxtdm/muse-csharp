@@ -44,7 +44,7 @@ namespace Muse
         ToolStripStatusLabel _statusLabel, _lineLabel, _speedLabel, _clockLabel, _dlLabel;
         int _statusSeq;   // 状态栏消息序号：新消息到时，旧消息的定时清理不再生效
         ToolStripProgressBar _dlBar;
-        System.Windows.Forms.Timer _clockTimer, _nodeTimer, _lineTimer, _guardTimer, _spaceTimer, _cacheTimer;
+        System.Windows.Forms.Timer _clockTimer, _nodeTimer, _lineTimer, _guardTimer, _spaceTimer, _cacheTimer, _optTimer;
         bool _loadPromptDone = false;
         NotifyIcon _tray;
         bool _trayHintShown = false;
@@ -262,6 +262,12 @@ namespace Muse
             _cacheTimer.Interval = 6 * 3600000;
             _cacheTimer.Tick += delegate { CacheCheck(); };
             _cacheTimer.Start();
+
+            // 每 30 分钟探一次锁定地区内最快节点并切过去（框死：只在锁定地区内找）
+            _optTimer = new System.Windows.Forms.Timer();
+            _optTimer.Interval = 30 * 60 * 1000;
+            _optTimer.Tick += delegate { OptimizeLine(); };
+            _optTimer.Start();
 
             CheckAccountClash();
             Shown += delegate
@@ -1149,19 +1155,49 @@ namespace Muse
         }
 
         // ---------- 定时器：失效切换 / 线路巡检 / 守卫 / 空间 / 缓存 / 流量 ----------
-        // 在锁定地区内找延迟最低的节点：先试上次记住的节点，再扫策略组（失效切换和巡检两处原来各写了一份）
-        Tuple<string, int> BestNodeInRegion(JArray all, string current, string region)
+        // 在锁定地区内找延迟最低的节点：先试上次记住的节点，再批量测速扫策略组
+        // （失效切换和巡检两处原来各写了一份；30 分钟优化巡检调时 ignoreSticky=true，
+        //  不认手动选的节点，只认最快速度）
+        // 框死：只在 region 内找，找不到返回 null，绝不跨区。
+        Tuple<string, int> BestNodeInRegion(string groupName, JArray all, string current, string region, bool ignoreSticky)
         {
-            string sticky = App.GetStr(_settings, "sticky_node", "");
-            if (sticky.Length > 0 && sticky != current && !Regions.IsJunkNode(sticky)
-                && Regions.RegionOf(sticky) == region)
+            if (!ignoreSticky)
             {
-                int? d = Regions.NodeDelay(sticky);
-                if (d != null) return Tuple.Create(sticky, d.Value);
+                string sticky = App.GetStr(_settings, "sticky_node", "");
+                if (sticky.Length > 0 && sticky != current && !Regions.IsJunkNode(sticky)
+                    && Regions.RegionOf(sticky) == region)
+                {
+                    int? d = Regions.NodeDelay(sticky);
+                    if (d != null) return Tuple.Create(sticky, d.Value);
+                }
             }
             Tuple<string, int> best = null;
             if (all != null)
             {
+                // 先批量测速，一次取回整组延迟（原来逐个测，一个地区 20-50 个节点最坏等几分钟）
+                Dictionary<string, double> delays = null;
+                bool batchOk = false;
+                if (!string.IsNullOrEmpty(groupName))
+                {
+                    delays = Regions.GroupDelays(groupName);
+                    batchOk = delays != null;
+                }
+                if (batchOk)
+                {
+                    foreach (JToken c in all)
+                    {
+                        string cand = (string)c;
+                        if (cand == current || Regions.IsJunkNode(cand)) continue;
+                        if (Regions.RegionOf(cand) != region) continue;
+                        double dv;
+                        if (!delays.TryGetValue(cand, out dv) || dv <= 0) continue;
+                        int d = (int)dv;
+                        if (best == null || d < best.Item2)
+                            best = Tuple.Create(cand, d);
+                    }
+                    return best;   // 批量测到了就以它为准；区内没一个能测出延迟就返回 null，不再串行烧时间
+                }
+                // 批量接口不通才回落到逐个测（老路子，同样只认 region 内）
                 foreach (JToken c in all)
                 {
                     string cand = (string)c;
@@ -1175,6 +1211,26 @@ namespace Muse
             return best;
         }
 
+        // 取主策略组：优先用 PollLine 缓存的组名只拉该组，失败再全量扫
+        // （原来 CheckNodes 每 60 秒全量拉一次 /proxies，又解析又排序）
+        Tuple<string, JObject> GetMainGroup()
+        {
+            string gname = _lineState.Group;
+            if (!string.IsNullOrEmpty(gname))
+            {
+                try
+                {
+                    JToken t = ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(gname));
+                    JObject info = t as JObject;
+                    if (info != null && (string)info["type"] == "Selector") return Tuple.Create(gname, info);
+                }
+                catch { }
+            }
+            Tuple<string, JObject> g = Regions.MainSelectorGroup();
+            if (g.Item1 != null) _lineState.Group = g.Item1;
+            return g;
+        }
+
         void CheckNodes()
         {
             if (_fail.Busy) return;
@@ -1185,7 +1241,7 @@ namespace Muse
             {
                 try
                 {
-                    Tuple<string, JObject> g = Regions.MainSelectorGroup();
+                    Tuple<string, JObject> g = GetMainGroup();
                     if (g.Item1 == null) return;
                     JToken nowTok = g.Item2["now"];
                     string current = nowTok == null ? "" : (string)nowTok;
@@ -1219,7 +1275,7 @@ namespace Muse
                         }
                         return;
                     }
-                    Tuple<string, int> best = BestNodeInRegion(g.Item2["all"] as JArray, current, region);
+                    Tuple<string, int> best = BestNodeInRegion(g.Item1, g.Item2["all"] as JArray, current, region, false);
                     if (best == null)
                     {
                         ShowStatus("线路「" + current + "」已失效，锁定地区内无可用线路", 15000);
@@ -1247,6 +1303,43 @@ namespace Muse
             });
         }
 
+        // 每 30 分钟一次：探锁定地区内最快节点并切过去（_optTimer 驱动）
+        // 框死：只在锁定地区内找；没锁地区不做；区内无可用节点保持当前，绝不跨区；
+        // 只有区内最快节点比当前更快才切，当前已是最快就不动。
+        bool _optBusy = false;
+        void OptimizeLine()
+        {
+            if (_optBusy) return;
+            if (!App.GetBool(_settings, "auto_failover", true)) return;
+            if (!App.CoreInUse) return;
+            string region = App.GetStr(_settings, "locked_region", "");
+            if (region.Length == 0) return;
+            _optBusy = true;
+            Task.Run(delegate ()
+            {
+                try
+                {
+                    Tuple<string, JObject> g = GetMainGroup();
+                    if (g.Item1 == null) return;
+                    JToken nowTok = g.Item2["now"];
+                    string current = nowTok == null ? "" : (string)nowTok;
+                    if (current.Length == 0) return;
+                    Tuple<string, int> best = BestNodeInRegion(g.Item1, g.Item2["all"] as JArray, current, region, true);
+                    if (best == null) return;   // 区内无可用节点，保持当前不跨区
+                    int? curDelay = Regions.NodeDelay(current);
+                    if (curDelay != null && best.Item2 >= curDelay.Value) return;   // 当前已是区内最快，不动
+                    ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(g.Item1), "PUT",
+                        App.NewKVObj("name", best.Item1));
+                    _lineState.Name = best.Item1;
+                    _lineState.DelayT = DateTime.Now;
+                    SetLine(best.Item1 + " " + best.Item2 + "ms");
+                    ShowStatus("30 分钟巡检：已切到「" + region + "」区内最快线路「" + best.Item1 + "」(" + best.Item2 + "ms)", 15000);
+                }
+                catch { }
+                finally { _optBusy = false; }
+            });
+        }
+
         void PollLine()
         {
             if (_lineState.Busy || !App.CoreInUse) return;
@@ -1255,26 +1348,10 @@ namespace Muse
             {
                 try
                 {
-                    if (!ProxyCore.CoreAlive()) return;
-                    string gname = _lineState.Group;
-                    JObject ginfo = null;
-                    if (gname != null && gname.Length > 0)
-                    {
-                        try
-                        {
-                            JToken t = ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(gname));
-                            ginfo = t as JObject;
-                        }
-                        catch { ginfo = null; }
-                    }
-                    if (ginfo == null || (string)ginfo["type"] != "Selector")
-                    {
-                        Tuple<string, JObject> g = Regions.MainSelectorGroup();
-                        if (g.Item1 == null) return;
-                        gname = g.Item1;
-                        ginfo = g.Item2;
-                        _lineState.Group = gname;
-                    }
+                    Tuple<string, JObject> g = GetMainGroup();
+                    if (g.Item1 == null) return;
+                    string gname = g.Item1;
+                    JObject ginfo = g.Item2;
                     JToken nowTok = ginfo["now"];
                     string now = nowTok == null ? "" : (string)nowTok;
                     if (now.Length == 0) return;
@@ -1288,7 +1365,7 @@ namespace Muse
                             if (_lineState.Mis >= 2)
                             {
                                 _lineState.Mis = 0;
-                                Tuple<string, int> best = BestNodeInRegion(ginfo["all"] as JArray, now, locked);
+                                Tuple<string, int> best = BestNodeInRegion(gname, ginfo["all"] as JArray, now, locked, false);
                                 if (best != null)
                                 {
                                     ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(gname), "PUT",

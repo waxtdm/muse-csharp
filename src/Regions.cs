@@ -69,6 +69,7 @@ namespace Muse
                 if (name.Contains(fr[0])) return fr[1];
             }
             string upper = name.ToUpperInvariant();
+            HashSet<string> parts = null;   // 2 字母 key 才需要分词，一轮只分一次（原来每个 key 都 Split 一次）
             foreach (string[] row in RegionKeys)
             {
                 string region = row[0];
@@ -79,7 +80,8 @@ namespace Muse
                     {
                         if (k.Length <= 2)
                         {
-                            string[] parts = Regex.Split(upper, "[^A-Z]+");
+                            if (parts == null)
+                                parts = new HashSet<string>(Regex.Split(upper, "[^A-Z]+"));
                             if (parts.Contains(k)) return region;
                         }
                         else if (upper.Contains(k)) return region;
@@ -117,6 +119,28 @@ namespace Muse
             }
             catch { }
             return null;
+        }
+
+        // 批量测速：一次取回整组延迟（服务端并行测全组，3.5 秒超时），失败返回 null
+        // 选线路对话框（NodePickerDialog）已经是这么做的，这里复用同一接口
+        public static Dictionary<string, double> GroupDelays(string groupName)
+        {
+            try
+            {
+                JToken dm = ProxyCore.CoreApi("/group/" + Uri.EscapeDataString(groupName)
+                    + "/delay?timeout=3500&url=https://www.gstatic.com/generate_204");
+                JObject dmo = dm as JObject;
+                if (dmo == null) return null;
+                if (dmo["error"] != null) return null;   // 核心报错（如 500/404 的 {"error": ...}），算批量接口不通，走串行回落
+                var delays = new Dictionary<string, double>();
+                foreach (JProperty p in dmo.Properties())
+                {
+                    if (p.Value.Type == JTokenType.Integer || p.Value.Type == JTokenType.Float)
+                        delays[p.Name] = (double)p.Value;
+                }
+                return delays;
+            }
+            catch { return null; }
         }
 
         // 找主策略组：非 GLOBAL 的 Selector，优先被引用次数多、节点多的

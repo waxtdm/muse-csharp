@@ -69,6 +69,8 @@ namespace Muse
                 }
             };
             _timer.Start();
+            // 关窗就停表：原来关掉后定时器还跑满 10 秒才停，白白碰已释放的控件
+            FormClosed += delegate { _timer.Stop(); _timer.Dispose(); };
         }
     }
 }
