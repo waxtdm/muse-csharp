@@ -41,10 +41,13 @@ namespace Muse
         Label _nodeLabel;
         Panel _host;
         StatusStrip _status;
-        ToolStripStatusLabel _statusLabel, _lineLabel, _speedLabel, _clockLabel, _dlLabel;
+        ToolStripStatusLabel _statusLabel, _lineLabel, _egressLabel, _speedLabel, _clockLabel, _dlLabel;
         int _statusSeq;   // 状态栏消息序号：新消息到时，旧消息的定时清理不再生效
         ToolStripProgressBar _dlBar;
         System.Windows.Forms.Timer _clockTimer, _nodeTimer, _lineTimer, _guardTimer, _spaceTimer, _cacheTimer, _optTimer;
+        bool _egressBusy = false;   // 出口自检进行中（防重入）
+        int _egressAutoTries = 0;   // 启动自检失败重试次数
+        bool _flushedLogin = false; // 退出落盘只做一次
         bool _loadPromptDone = false;
         NotifyIcon _tray;
         bool _trayHintShown = false;
@@ -95,7 +98,7 @@ namespace Muse
             _settings = settings;
             _browserArgs = browserArgs;
             _launchedGuess = launchedGuess;
-            Text = "Muse";
+            Text = "Muse " + App.Version;
             // 左上角图标：登录页那个胖乎乎的小人（base64 内嵌在 AppIcon.cs，免文件，自动更新也能带上）
             try
             {
@@ -140,6 +143,7 @@ namespace Muse
             _cfgMenu = new ContextMenuStrip();
             _cfgMenu.Items.Add("代理设置", null, delegate { new ProxyDialog(this, _settings).ShowDialog(this); });
             _cfgMenu.Items.Add("检查更新", null, delegate { CheckUpdate(true); });
+            _cfgMenu.Items.Add("出口自检", null, delegate { EgressCheck(true); });
             _cfgBtn = new Button();
             _cfgBtn.Text = "配置 ▾";
             _cfgBtn.AutoSize = true;
@@ -172,6 +176,9 @@ namespace Muse
             _statusLabel.Spring = true;
             _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
             _lineLabel = new ToolStripStatusLabel("—");
+            _egressLabel = new ToolStripStatusLabel("出口 —");
+            _egressLabel.ToolTipText = "点击重新检测出口";
+            _egressLabel.Click += delegate { EgressCheck(true); };
             _speedLabel = new ToolStripStatusLabel("—");
             _clockLabel = new ToolStripStatusLabel("");
             _clockLabel.Font = new Font(_clockLabel.Font, FontStyle.Bold);
@@ -182,6 +189,7 @@ namespace Muse
             _dlBar.Visible = false;
             _status.Items.Add(_statusLabel);
             _status.Items.Add(_lineLabel);
+            _status.Items.Add(_egressLabel);
             _status.Items.Add(_speedLabel);
             _status.Items.Add(_clockLabel);
             _status.Items.Add(_dlLabel);
@@ -221,6 +229,8 @@ namespace Muse
                 }
             };
             FormClosing += delegate { try { _tray.Visible = false; _tray.Dispose(); } catch { } };
+            // 退出/更新重启前把各账号浏览器干净关掉，Cookie 落盘，免得重启后掉登录
+            FormClosing += delegate { FlushLoginState(); };
             Shown += delegate { CheckUpdate(false); };
 
             _clockTimer = new System.Windows.Forms.Timer();
@@ -268,6 +278,9 @@ namespace Muse
             _optTimer.Interval = 30 * 60 * 1000;
             _optTimer.Tick += delegate { OptimizeLine(); };
             _optTimer.Start();
+
+            // 启动后查一次真实出口（走核心端口测），核心没起来就隔一会重试两次
+            App.OneShot(8000, delegate { EgressCheck(false); });
 
             CheckAccountClash();
             Shown += delegate
@@ -896,6 +909,7 @@ namespace Muse
                         || u.AbsolutePath.Contains("/sign-in") || u.AbsolutePath.Contains("/signin");
                     if (e.IsSuccess && u.Host.EndsWith("muse.ai") && !isLogin)
                     {
+                        if (!ls.WasIn) TouchCookies(core);   // 刚登录进来，读一次 Cookie 促使写盘
                         ls.WasIn = true;
                         ls.DropNoted = false;
                     }
@@ -1337,6 +1351,131 @@ namespace Muse
                 }
                 catch { }
                 finally { _optBusy = false; }
+            });
+        }
+
+        // 退出/更新重启前把各账号浏览器干净关掉：WebView2 没有显式的“Cookie 写盘”接口，
+        // 干净 Dispose 视图 -> 浏览器进程正常退出 -> 登录态落盘，这是能保证的路子。
+        // 原来退出时视图从不 Dispose，进程一退 Chromium 子进程被强杀，刚登录的 Cookie
+        // 可能还没写到硬盘，重启就掉登录、要重收验证码。FormClosing 覆盖点 X、托盘退出、
+        // 更新重启和 Revive 重启（后两条都走 Application.Exit，同样触发 FormClosing）。
+        void FlushLoginState()
+        {
+            if (_flushedLogin) return;
+            _flushedLogin = true;
+            try
+            {
+                // 先关弹窗（与账号共用环境），再关各账号视图
+                var forms = new List<Form>();
+                foreach (Form fm in Application.OpenForms) forms.Add(fm);
+                foreach (Form fm in forms)
+                {
+                    if (fm is PopupForm) { try { fm.Close(); } catch { } }
+                }
+                var views = new List<WebView2>(_views.Values);
+                foreach (WebView2 v in views)
+                {
+                    try { v.Dispose(); } catch { }
+                }
+                if (views.Count > 0) Thread.Sleep(400);   // 给 Chromium 一点时间把登录态写完
+            }
+            catch { }
+        }
+
+        // 登录后读一次 Cookie，促使浏览器把登录态写盘（无显式刷盘接口，尽力而为；
+        // 真正的保证是退出时的干净 Dispose，见 FlushLoginState）
+        void TouchCookies(CoreWebView2 core)
+        {
+            try
+            {
+                var t = core.CookieManager.GetCookiesAsync("https://muse.ai");
+                t.ContinueWith(delegate (Task<List<CoreWebView2Cookie>> done)
+                {
+                    try { var x = done.Result; } catch { }
+                });
+            }
+            catch { }
+        }
+
+        // 出口自检：经核心端口查真实出口 IP/地区/ISP，证明没跳区（借 MuseDeck 的审计思路，简化版）。
+        // 只走核心端口查，查不到就报“未取到”，绝不直连兜底——直连测的是家里宽带 IP，会误导。
+        internal class EgressInfo
+        {
+            public string Ip, Country, Code, Isp, RegionCn, Text, Tip;
+            public bool Match;
+        }
+
+        internal static EgressInfo ParseEgress(string json, string lockedRegion)
+        {
+            try
+            {
+                JObject o = JObject.Parse(json);
+                JToken succ = o["success"];
+                if (succ == null || succ.Type != JTokenType.Boolean || !(bool)succ) return null;
+                var info = new EgressInfo();
+                info.Ip = (string)o["ip"];
+                info.Country = (string)o["country"];
+                info.Code = (string)o["country_code"];
+                JObject conn = o["connection"] as JObject;
+                if (conn != null)
+                {
+                    info.Isp = (string)conn["isp"];
+                    if (string.IsNullOrEmpty(info.Isp)) info.Isp = (string)conn["org"];
+                }
+                if (string.IsNullOrEmpty(info.Ip)) return null;
+                info.RegionCn = Regions.RegionOf(info.Code);
+                if (info.RegionCn == null) info.RegionCn = Regions.RegionOf(info.Country);
+                string where = info.RegionCn != null ? info.RegionCn : (info.Country ?? "");
+                info.Text = "出口 " + info.Ip + (where.Length > 0 ? " " + where : "");
+                info.Tip = "出口 IP：" + info.Ip
+                    + "\r\n国家：" + (info.Country ?? "") + (string.IsNullOrEmpty(info.Code) ? "" : " (" + info.Code + ")")
+                    + (string.IsNullOrEmpty(info.Isp) ? "" : "\r\nISP：" + info.Isp)
+                    + "\r\n点击重新检测";
+                info.Match = string.IsNullOrEmpty(lockedRegion) || info.RegionCn == lockedRegion;
+                return info;
+            }
+            catch { return null; }
+        }
+
+        void EgressCheck(bool manual)
+        {
+            if (_egressBusy) return;
+            _egressBusy = true;
+            Task.Run(delegate ()
+            {
+                EgressInfo info = null;
+                try
+                {
+                    string json = ProxyCore.FetchViaProxies("https://ipwho.is/", "Muse-EgressCheck", 10,
+                        new string[] { "http://127.0.0.1:" + App.CorePort },
+                        delegate (HttpClient c) { return c.GetStringAsync("https://ipwho.is/").GetAwaiter().GetResult(); });
+                    info = ParseEgress(json, App.GetStr(_settings, "locked_region", ""));
+                }
+                catch { info = null; }
+                _egressBusy = false;
+                if (info != null)
+                {
+                    Ui(delegate
+                    {
+                        _egressLabel.Text = info.Text;
+                        _egressLabel.ToolTipText = info.Tip;
+                        _egressLabel.ForeColor = info.Match ? SystemColors.ControlText : Color.Red;
+                    });
+                    if (!info.Match)
+                        ShowStatus("出口自检：当前出口在「" + (info.RegionCn ?? info.Country) + "」，不是锁定的「"
+                            + App.GetStr(_settings, "locked_region", "") + "」，可能跳区了", 20000);
+                }
+                else
+                {
+                    Ui(delegate { _egressLabel.Text = "出口 未取到"; });
+                    if (manual)
+                        ShowStatus("出口自检没取到：核心没起来或出口不通，稍后再点一次", 10000);
+                    else if (_egressAutoTries < 2)
+                    {
+                        _egressAutoTries++;
+                        App.OneShot(15000, delegate { EgressCheck(false); });
+                    }
+                }
             });
         }
 
