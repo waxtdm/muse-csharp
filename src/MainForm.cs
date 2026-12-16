@@ -1401,10 +1401,69 @@ namespace Muse
         // 只走核心端口查，查不到就报“未取到”，绝不直连兜底——直连测的是家里宽带 IP，会误导。
         internal class EgressInfo
         {
-            public string Ip, Country, Code, Isp, RegionCn, Text, Tip;
+            public string Ip, Country, Code, Isp, RegionCn, Text, Tip, City, Asn;
+            public int Purity = -1;      // 纯净度 0-100，-1 = 没取到
+            public bool? Residential;    // true 住宅 / false 机房 / null 未知
+            public bool? Broadcast;      // true 广播 / false 原生 / null 未知
             public bool Match;
         }
 
+        // 地区判定 + 底栏文字 + 悬停详情，两条通道共用；字段缺失就不显示对应项
+        static void FinishEgress(EgressInfo info, string lockedRegion)
+        {
+            info.RegionCn = Regions.RegionOf(info.Code);
+            if (info.RegionCn == null) info.RegionCn = Regions.RegionOf(info.Country);
+            string where = info.RegionCn != null ? info.RegionCn : (info.Country ?? "");
+            info.Text = "出口 " + info.Ip + (where.Length > 0 ? " · " + where : "")
+                + (info.Purity >= 0 ? " · 纯净度" + info.Purity : "");
+            string tip = "出口 IP：" + info.Ip
+                + "\r\n国家：" + (info.Country ?? "") + (string.IsNullOrEmpty(info.Code) ? "" : " (" + info.Code + ")");
+            if (!string.IsNullOrEmpty(info.City)) tip += "\r\n城市：" + info.City;
+            if (!string.IsNullOrEmpty(info.Isp))
+                tip += "\r\nISP：" + info.Isp + (string.IsNullOrEmpty(info.Asn) ? "" : " (AS" + info.Asn + ")");
+            if (info.Residential.HasValue) tip += "\r\n类型：" + (info.Residential.Value ? "住宅 IP" : "机房 IP");
+            if (info.Broadcast.HasValue) tip += "\r\n" + (info.Broadcast.Value ? "广播 IP" : "原生 IP");
+            if (info.Purity >= 0) tip += "\r\n纯净度：" + info.Purity + "（越高越干净）";
+            tip += "\r\n点击重新检测";
+            info.Tip = tip;
+            info.Match = string.IsNullOrEmpty(lockedRegion) || info.RegionCn == lockedRegion;
+        }
+
+        // 主通道 ippure：带纯净度（100 - fraudScore）和住宅/广播标记。
+        // 接口官方注明测试阶段可能变动，IPv6 响应无 fraudScore 等字段，解析必须容错。
+        internal static EgressInfo ParseIppure(string json, string lockedRegion)
+        {
+            try
+            {
+                JObject o = JObject.Parse(json);
+                var info = new EgressInfo();
+                info.Ip = (string)o["ip"];
+                if (string.IsNullOrEmpty(info.Ip)) return null;
+                info.Country = (string)o["country"];
+                info.Code = (string)o["countryCode"];
+                info.City = (string)o["city"];
+                info.Isp = (string)o["asOrganization"];
+                JToken asn = o["asn"];
+                if (asn != null && asn.Type != JTokenType.Null) info.Asn = asn.ToString();
+                JToken fs = o["fraudScore"];
+                if (fs != null && (fs.Type == JTokenType.Integer || fs.Type == JTokenType.Float))
+                {
+                    int score = (int)Math.Round((double)fs);
+                    if (score < 0) score = 0;
+                    if (score > 100) score = 100;
+                    info.Purity = 100 - score;
+                }
+                JToken res = o["isResidential"];
+                if (res != null && res.Type == JTokenType.Boolean) info.Residential = (bool)res;
+                JToken bc = o["isBroadcast"];
+                if (bc != null && bc.Type == JTokenType.Boolean) info.Broadcast = (bool)bc;
+                FinishEgress(info, lockedRegion);
+                return info;
+            }
+            catch { return null; }
+        }
+
+        // 兜底通道 ipwho.is：只有 IP + 地区 + ISP，无纯净度
         internal static EgressInfo ParseEgress(string json, string lockedRegion)
         {
             try
@@ -1423,16 +1482,20 @@ namespace Muse
                     if (string.IsNullOrEmpty(info.Isp)) info.Isp = (string)conn["org"];
                 }
                 if (string.IsNullOrEmpty(info.Ip)) return null;
-                info.RegionCn = Regions.RegionOf(info.Code);
-                if (info.RegionCn == null) info.RegionCn = Regions.RegionOf(info.Country);
-                string where = info.RegionCn != null ? info.RegionCn : (info.Country ?? "");
-                info.Text = "出口 " + info.Ip + (where.Length > 0 ? " " + where : "");
-                info.Tip = "出口 IP：" + info.Ip
-                    + "\r\n国家：" + (info.Country ?? "") + (string.IsNullOrEmpty(info.Code) ? "" : " (" + info.Code + ")")
-                    + (string.IsNullOrEmpty(info.Isp) ? "" : "\r\nISP：" + info.Isp)
-                    + "\r\n点击重新检测";
-                info.Match = string.IsNullOrEmpty(lockedRegion) || info.RegionCn == lockedRegion;
+                FinishEgress(info, lockedRegion);
                 return info;
+            }
+            catch { return null; }
+        }
+
+        EgressInfo TryEgress(string url, string locked, bool ippure)
+        {
+            try
+            {
+                string json = ProxyCore.FetchViaProxies(url, "Muse-EgressCheck", 10,
+                    new string[] { "http://127.0.0.1:" + App.CorePort },
+                    delegate (HttpClient c) { return c.GetStringAsync(url).GetAwaiter().GetResult(); });
+                return ippure ? ParseIppure(json, locked) : ParseEgress(json, locked);
             }
             catch { return null; }
         }
@@ -1443,15 +1506,10 @@ namespace Muse
             _egressBusy = true;
             Task.Run(delegate ()
             {
-                EgressInfo info = null;
-                try
-                {
-                    string json = ProxyCore.FetchViaProxies("https://ipwho.is/", "Muse-EgressCheck", 10,
-                        new string[] { "http://127.0.0.1:" + App.CorePort },
-                        delegate (HttpClient c) { return c.GetStringAsync("https://ipwho.is/").GetAwaiter().GetResult(); });
-                    info = ParseEgress(json, App.GetStr(_settings, "locked_region", ""));
-                }
-                catch { info = null; }
+                string locked = App.GetStr(_settings, "locked_region", "");
+                // 双通道：先 ippure（带纯净度），失败再 ipwho.is 兜底；都只走核心端口
+                EgressInfo info = TryEgress("https://my.ippure.com/v1/info", locked, true);
+                if (info == null) info = TryEgress("https://ipwho.is/", locked, false);
                 _egressBusy = false;
                 if (info != null)
                 {
@@ -1463,7 +1521,7 @@ namespace Muse
                     });
                     if (!info.Match)
                         ShowStatus("出口自检：当前出口在「" + (info.RegionCn ?? info.Country) + "」，不是锁定的「"
-                            + App.GetStr(_settings, "locked_region", "") + "」，可能跳区了", 20000);
+                            + locked + "」，可能跳区了", 20000);
                 }
                 else
                 {
