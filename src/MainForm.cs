@@ -5,6 +5,8 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1500,6 +1502,149 @@ namespace Muse
             catch { return null; }
         }
 
+        // ippure 对 IPv6 出口不返回纯净度：拿到 IPv6 且无纯净度时，改走 IPv4 再查一次
+        internal static bool NeedsIpv4Retry(EgressInfo info)
+        {
+            return info != null && info.Purity < 0 && info.Ip != null && info.Ip.IndexOf(':') >= 0;
+        }
+
+        // 从 DoH 响应里取第一个 A 记录
+        internal static string ParseDohA(string json)
+        {
+            try
+            {
+                JObject o = JObject.Parse(json);
+                JArray ans = o["Answer"] as JArray;
+                if (ans == null) return null;
+                foreach (JToken t in ans)
+                {
+                    JObject a = t as JObject;
+                    if (a == null) continue;
+                    JToken ty = a["type"];
+                    string data = (string)a["data"];
+                    if (ty != null && ty.Type == JTokenType.Integer && (int)ty == 1
+                        && !string.IsNullOrEmpty(data) && data.IndexOf(':') < 0)
+                        return data;
+                }
+                return null;
+            }
+            catch { return null; }
+        }
+
+        EgressInfo TryIppureIpv4(string locked)
+        {
+            try
+            {
+                string dohUrl = "https://dns.google/resolve?name=my.ippure.com&type=A";
+                string doh = ProxyCore.FetchViaProxies(dohUrl, "Muse-EgressCheck", 10,
+                    new string[] { "http://127.0.0.1:" + App.CorePort },
+                    delegate (HttpClient c) { return c.GetStringAsync(dohUrl).GetAwaiter().GetResult(); });
+                string ip = ParseDohA(doh);
+                if (ip == null) return null;
+                string body = FetchIppureViaIpv4("127.0.0.1", App.CorePort, ip);
+                if (body == null) return null;
+                return ParseIppure(body, locked);
+            }
+            catch { return null; }
+        }
+
+        // 经核心代理 CONNECT 到 ippure 的 IPv4 地址、TLS SNI 仍用域名，迫使出口走 IPv4
+        // （节点出口是 IPv6 时 ippure 不返回纯净度，IPv4 才返回；2026-12-16 实测确认）
+        internal static string FetchIppureViaIpv4(string proxyHost, int proxyPort, string targetIp)
+        {
+            TcpClient tcp = null;
+            try
+            {
+                tcp = new TcpClient();
+                IAsyncResult ar = tcp.BeginConnect(proxyHost, proxyPort, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(8000)) return null;
+                tcp.EndConnect(ar);
+                NetworkStream ns = tcp.GetStream();
+                ns.ReadTimeout = 8000;
+                ns.WriteTimeout = 8000;
+                byte[] cb = Encoding.ASCII.GetBytes(
+                    "CONNECT " + targetIp + ":443 HTTP/1.1\r\nHost: " + targetIp + ":443\r\n\r\n");
+                ns.Write(cb, 0, cb.Length);
+                string head = ReadHeaderBlock(ns);
+                if (head == null || head.IndexOf(" 200") < 0) return null;
+                using (SslStream ssl = new SslStream(ns, false))
+                {
+                    ssl.ReadTimeout = 8000;
+                    ssl.WriteTimeout = 8000;
+                    ssl.AuthenticateAsClient("my.ippure.com");
+                    byte[] rb = Encoding.ASCII.GetBytes(
+                        "GET /v1/info HTTP/1.1\r\nHost: my.ippure.com\r\nUser-Agent: Muse-EgressCheck\r\n"
+                        + "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+                    ssl.Write(rb, 0, rb.Length);
+                    ssl.Flush();
+                    MemoryStream ms = new MemoryStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = ssl.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
+                    return ExtractHttpBody(Encoding.UTF8.GetString(ms.ToArray()));
+                }
+            }
+            catch { return null; }
+            finally { if (tcp != null) try { tcp.Close(); } catch { } }
+        }
+
+        // 逐字节读到响应头结束，避免多读进 TLS 字节
+        static string ReadHeaderBlock(NetworkStream ns)
+        {
+            MemoryStream ms = new MemoryStream();
+            int b;
+            while (ms.Length < 16384 && (b = ns.ReadByte()) >= 0)
+            {
+                ms.WriteByte((byte)b);
+                if (ms.Length >= 4)
+                {
+                    byte[] a = ms.ToArray();
+                    int l = a.Length;
+                    if (a[l - 4] == 13 && a[l - 3] == 10 && a[l - 2] == 13 && a[l - 1] == 10)
+                        return Encoding.ASCII.GetString(a);
+                }
+            }
+            return null;
+        }
+
+        internal static string ExtractHttpBody(string resp)
+        {
+            if (string.IsNullOrEmpty(resp)) return null;
+            int idx = resp.IndexOf("\r\n\r\n");
+            if (idx < 0) return null;
+            string head = resp.Substring(0, idx);
+            if (head.IndexOf(" 200") < 0) return null;
+            string body = resp.Substring(idx + 4);
+            if (head.ToLowerInvariant().IndexOf("transfer-encoding: chunked") >= 0)
+                body = Dechunk(body);
+            return body;
+        }
+
+        internal static string Dechunk(string s)
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                int pos = 0;
+                while (pos < s.Length)
+                {
+                    int eol = s.IndexOf("\r\n", pos);
+                    if (eol < 0) break;
+                    string sizeText = s.Substring(pos, eol - pos).Trim();
+                    int semi = sizeText.IndexOf(';');
+                    if (semi >= 0) sizeText = sizeText.Substring(0, semi);
+                    int size = Convert.ToInt32(sizeText, 16);
+                    if (size <= 0) break;
+                    int start = eol + 2;
+                    if (start + size > s.Length) size = s.Length - start;
+                    sb.Append(s.Substring(start, size));
+                    pos = start + size + 2;
+                }
+                return sb.ToString();
+            }
+            catch { return s; }
+        }
+
         void EgressCheck(bool manual)
         {
             if (_egressBusy) return;
@@ -1509,6 +1654,12 @@ namespace Muse
                 string locked = App.GetStr(_settings, "locked_region", "");
                 // 双通道：先 ippure（带纯净度），失败再 ipwho.is 兜底；都只走核心端口
                 EgressInfo info = TryEgress("https://my.ippure.com/v1/info", locked, true);
+                if (NeedsIpv4Retry(info))
+                {
+                    // 出口是 IPv6 时 ippure 不给纯净度，强制 IPv4 再查一次
+                    EgressInfo info4 = TryIppureIpv4(locked);
+                    if (info4 != null && info4.Purity >= 0) info = info4;
+                }
                 if (info == null) info = TryEgress("https://ipwho.is/", locked, false);
                 _egressBusy = false;
                 if (info != null)
