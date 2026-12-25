@@ -23,6 +23,7 @@ namespace Muse
     public class MainForm : Form
     {
         readonly JObject _settings;
+        readonly string _flag;
         readonly string _browserArgs;
         readonly bool _launchedGuess;
         readonly List<string> _accounts = new List<string>();
@@ -98,6 +99,7 @@ namespace Muse
         public MainForm(JObject settings, string flag, string browserArgs, bool launchedGuess)
         {
             _settings = settings;
+            _flag = flag;
             _browserArgs = browserArgs;
             _launchedGuess = launchedGuess;
             Text = "Muse " + App.Version;
@@ -179,10 +181,21 @@ namespace Muse
             _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
             _lineLabel = new ToolStripStatusLabel("—");
             _lineLabel.ToolTipText = "双击切到锁定地区内最快线路";
+            // ToolStripItem 的 DoubleClick 默认不触发，必须显式开 DoubleClickEnabled
+            // （v31 漏了这行，真机双击毫无反应）
+            _lineLabel.DoubleClickEnabled = true;
             _lineLabel.DoubleClick += delegate { OptimizeLineManual(); };
+            // 节点/出口标签限宽：长节点名 + IPv6 出口会把状态反馈（Spring）挤没，
+            // 限宽 + 文字截断（SetLine/FinishEgress）给反馈留保底宽度
+            _lineLabel.AutoSize = false;
+            _lineLabel.Width = 240;
+            _lineLabel.TextAlign = ContentAlignment.MiddleLeft;
             _egressLabel = new ToolStripStatusLabel("出口 —");
             _egressLabel.ToolTipText = "点击重新检测出口";
             _egressLabel.Click += delegate { EgressCheck(true); };
+            _egressLabel.AutoSize = false;
+            _egressLabel.Width = 340;
+            _egressLabel.TextAlign = ContentAlignment.MiddleLeft;
             _speedLabel = new ToolStripStatusLabel("—");
             _clockLabel = new ToolStripStatusLabel("");
             _clockLabel.Font = new Font(_clockLabel.Font, FontStyle.Bold);
@@ -283,32 +296,53 @@ namespace Muse
             _optTimer.Tick += delegate { OptimizeLine(); };
             _optTimer.Start();
 
-            // 启动后查一次真实出口（走核心端口测），核心没起来就隔一会重试两次
-            App.OneShot(8000, delegate { EgressCheck(false); });
-
             CheckAccountClash();
             Shown += delegate
             {
-                SwitchTo(_accounts[0]);
-                PrewarmNext(1);
-                if (_launchedGuess)
+                // 锁了地区且走核心：先等核心起来、把线路恢复到锁定地区，再加载页面，
+                // 免得更新重启后组选择落回「自动选择」、首屏就从别的地区出口出去。
+                // 恢复失败/超时也照常开页面，PollLine 守卫会继续纠偏。
+                if (App.CoreInUse && App.GetStr(_settings, "locked_region", "").Length > 0)
                 {
                     Task.Run(delegate ()
                     {
-                        bool wasBlocked = App.ProxyBlocked;
-                        Thread.Sleep(1500);
-                        string nf = ProxyDetect.DetectProxyFlag(_settings);
-                        App.Set(_settings, "last_flag", nf);
-                        App.Set(_settings, "last_desc", App.LastProxyDesc);
-                        App.SaveSettings(_settings);
-                        if (wasBlocked && nf != flag && !nf.Contains("127.0.0.1:9"))
+                        int waited = 0;
+                        while (!ProxyCore.CoreAlive() && waited < 20000)
                         {
-                            BeginInvoke(new Action(delegate { Revive(); }));
+                            Thread.Sleep(500);
+                            waited += 500;
                         }
+                        try { RestoreLockedLine(); } catch { }
+                        BeginInvoke(new Action(delegate { AfterShown(); }));
                     });
                 }
-                Task.Run(delegate () { TrafficWorker(); });
+                else AfterShown();
             };
+        }
+
+        void AfterShown()
+        {
+            // 启动后查一次真实出口（走核心端口测），核心没起来就隔一会重试两次
+            App.OneShot(8000, delegate { EgressCheck(false); });
+            SwitchTo(_accounts[0]);
+            PrewarmNext(1);
+            if (_launchedGuess)
+            {
+                Task.Run(delegate ()
+                {
+                    bool wasBlocked = App.ProxyBlocked;
+                    Thread.Sleep(1500);
+                    string nf = ProxyDetect.DetectProxyFlag(_settings);
+                    App.Set(_settings, "last_flag", nf);
+                    App.Set(_settings, "last_desc", App.LastProxyDesc);
+                    App.SaveSettings(_settings);
+                    if (wasBlocked && nf != _flag && !nf.Contains("127.0.0.1:9"))
+                    {
+                        BeginInvoke(new Action(delegate { Revive(); }));
+                    }
+                });
+            }
+            Task.Run(delegate () { TrafficWorker(); });
         }
 
         // 跨线程调 UI 的样板：已在 UI 线程直接跑，否则抛回 UI 线程；窗口已释放就静默丢掉
@@ -342,6 +376,9 @@ namespace Muse
 
         void SetLine(string text)
         {
+            // 长节点名截断保尾（延迟在尾巴上），免得挤掉状态反馈
+            if (text != null && text.Length > 34)
+                text = text.Substring(0, 20) + "…" + text.Substring(text.Length - 13);
             Ui(delegate { _lineLabel.Text = text; });
         }
 
@@ -1229,10 +1266,122 @@ namespace Muse
             return best;
         }
 
-        // 取主策略组：优先用 PollLine 缓存的组名只拉该组，失败再全量扫
-        // （原来 CheckNodes 每 60 秒全量拉一次 /proxies，又解析又排序）
+        // 切线路统一入口：PUT 成功后同步 sticky_node/locked_group 落盘，
+        // 下次启动恢复和守卫纠偏都靠它定位（以前各处只 PUT 不记，重启就丢）
+        void SwitchLine(string gname, string node)
+        {
+            ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(gname), "PUT",
+                App.NewKVObj("name", node));
+            App.Set(_settings, "sticky_node", node);
+            App.Set(_settings, "locked_group", gname);
+            App.SaveSettings(_settings);
+            _lineState.Name = node;
+            _lineState.DelayT = DateTime.Now;
+            _lineState.Group = gname;
+        }
+
+        JObject FetchProxies()
+        {
+            try
+            {
+                JToken data = ProxyCore.CoreApi("/proxies");
+                return data == null ? null : data["proxies"] as JObject;
+            }
+            catch { return null; }
+        }
+
+        // now 可能是嵌套组（如「自动选择」URLTest 组）：递归解析到叶子节点判地区。
+        // v31 的洞：now 是组时 RegionOf 返回 null，守卫当没事，出口跳日本也没人纠。
+        static string ResolveLeaf(string now, JObject proxies, out bool isGroup)
+        {
+            isGroup = false;
+            string cur = now;
+            if (proxies == null || string.IsNullOrEmpty(cur)) return cur;
+            for (int depth = 0; depth < 10; depth++)
+            {
+                JObject info = proxies[cur] as JObject;
+                if (info == null) break;
+                JArray all = info["all"] as JArray;
+                string next = (string)info["now"];
+                if (all == null || all.Count == 0 || string.IsNullOrEmpty(next) || next == cur) break;
+                isGroup = true;
+                cur = next;
+            }
+            return cur;
+        }
+
+        // 当前线路是否跑出锁定地区：now 是组 / 叶子地区认不出 / 地区不符，都算跑偏。
+        // now 正是上次 PUT 的 sticky 叶子且地区对得上时不拉全量 /proxies（PollLine 每 5 秒跑）。
+        bool LineDrifted(string now, string locked, out string leaf)
+        {
+            leaf = now;
+            string sticky = App.GetStr(_settings, "sticky_node", "");
+            if (now == sticky && Regions.RegionOf(now) == locked) return false;
+            string nowRegion = Regions.RegionOf(now);
+            if (nowRegion != null && nowRegion != locked) return true;
+            bool isGroup;
+            leaf = ResolveLeaf(now, FetchProxies(), out isGroup);
+            return isGroup || Regions.RegionOf(leaf) != locked;
+        }
+
+        // 纠偏目标：优先 sticky_node（须在组内、地区匹配、不是当前值），否则区内最快
+        Tuple<string, int> CorrectionTarget(string gname, JArray all, string now, string locked)
+        {
+            string sticky = App.GetStr(_settings, "sticky_node", "");
+            if (sticky.Length > 0 && sticky != now && Regions.RegionOf(sticky) == locked && all != null)
+            {
+                foreach (JToken t in all)
+                {
+                    if ((string)t == sticky) return Tuple.Create(sticky, 0);
+                }
+            }
+            return BestNodeInRegion(gname, all, now, locked, true);
+        }
+
+        // 启动恢复：核心起来后、加载页面前，把跑偏的线路切回锁定地区。
+        // 返回 true 表示做了纠偏。没锁地区/没走核心/已在区内叶子上都不动。
+        internal bool RestoreLockedLine()
+        {
+            string locked = App.GetStr(_settings, "locked_region", "");
+            if (locked.Length == 0 || !App.CoreInUse) return false;
+            Tuple<string, JObject> g = GetMainGroup();
+            if (g.Item1 == null) return false;
+            JToken nowTok = g.Item2["now"];
+            string now = nowTok == null ? "" : (string)nowTok;
+            if (now.Length == 0) return false;
+            string leaf;
+            if (!LineDrifted(now, locked, out leaf)) return false;
+            Tuple<string, int> target = CorrectionTarget(g.Item1, g.Item2["all"] as JArray, now, locked);
+            if (target == null)
+            {
+                ShowStatus("锁定地区「" + locked + "」暂无可用线路，保持当前「" + now + "」，不跨区", 15000);
+                return false;
+            }
+            SwitchLine(g.Item1, target.Item1);
+            SetLine(target.Item2 > 0 ? target.Item1 + " " + target.Item2 + "ms" : target.Item1);
+            ShowStatus("已恢复锁定地区「" + locked + "」线路：" + target.Item1, 15000);
+            return true;
+        }
+
+        // 取主策略组：优先 locked_group（用户锁定时那个组），再 PollLine 缓存组名，
+        // 都不行才全量扫启发式挑（以前不认 locked_group，重启可能挑到别的组）
         Tuple<string, JObject> GetMainGroup()
         {
+            string lockedGroup = App.GetStr(_settings, "locked_group", "");
+            if (!string.IsNullOrEmpty(lockedGroup))
+            {
+                try
+                {
+                    JToken t = ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(lockedGroup));
+                    JObject info = t as JObject;
+                    if (info != null && (string)info["type"] == "Selector")
+                    {
+                        _lineState.Group = lockedGroup;
+                        return Tuple.Create(lockedGroup, info);
+                    }
+                }
+                catch { }
+            }
             string gname = _lineState.Group;
             if (!string.IsNullOrEmpty(gname))
             {
@@ -1309,8 +1458,7 @@ namespace Muse
                         }
                         return;
                     }
-                    ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(g.Item1), "PUT",
-                        App.NewKVObj("name", best.Item1));
+                    SwitchLine(g.Item1, best.Item1);
                     _fail.N = 0;
                     _fail.Since = DateTime.MinValue;
                     SetLine(best.Item1 + " " + best.Item2 + "ms");
@@ -1370,16 +1518,15 @@ namespace Muse
                         return;
                     }
                     int? curDelay = Regions.NodeDelay(current);
-                    if (curDelay != null && best.Item2 >= curDelay.Value)
+                    string leaf;
+                    bool drifted = LineDrifted(current, region, out leaf);
+                    if (!drifted && curDelay != null && best.Item2 >= curDelay.Value)
                     {
-                        // 当前已是区内最快，不动
+                        // 当前已是区内最快，不动（跑偏时不比延迟：组/外区叶子再快也切回区内）
                         if (manual) ShowStatus("当前已是「" + region + "」区内最快线路「" + current + "」(" + curDelay.Value + "ms)", 10000);
                         return;
                     }
-                    ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(g.Item1), "PUT",
-                        App.NewKVObj("name", best.Item1));
-                    _lineState.Name = best.Item1;
-                    _lineState.DelayT = DateTime.Now;
+                    SwitchLine(g.Item1, best.Item1);
                     SetLine(best.Item1 + " " + best.Item2 + "ms");
                     ShowStatus((manual ? "" : "30 分钟巡检：") + "已切到「" + region + "」区内最快线路「" + best.Item1 + "」(" + best.Item2 + "ms)", 15000);
                     if (manual) EgressCheck(false);   // 出口显示跟着新节点刷新，免得底栏还是旧 IP/纯净度
@@ -1452,8 +1599,11 @@ namespace Muse
             info.RegionCn = Regions.RegionOf(info.Code);
             if (info.RegionCn == null) info.RegionCn = Regions.RegionOf(info.Country);
             string where = info.RegionCn != null ? info.RegionCn : (info.Country ?? "");
-            info.Text = "出口 " + info.Ip + (where.Length > 0 ? " · " + where : "")
-                + (info.Purity >= 0 ? " · 纯净度" + info.Purity : "");
+            // IPv6 地址太长，底栏截断显示（悬停看全），免得挤掉状态反馈
+            string ipShow = info.Ip != null && info.Ip.IndexOf(':') >= 0 && info.Ip.Length > 22
+                ? info.Ip.Substring(0, 19) + "…" : info.Ip;
+            info.Text = "出口 " + ipShow + (where.Length > 0 ? " · " + where : "")
+                + (info.Purity >= 0 ? " · 纯净度" + info.Purity : " · 纯净度未取到");
             string tip = "出口 IP：" + info.Ip
                 + "\r\n国家：" + (info.Country ?? "") + (string.IsNullOrEmpty(info.Code) ? "" : " (" + info.Code + ")");
             if (!string.IsNullOrEmpty(info.City)) tip += "\r\n城市：" + info.City;
@@ -1462,6 +1612,7 @@ namespace Muse
             if (info.Residential.HasValue) tip += "\r\n类型：" + (info.Residential.Value ? "住宅 IP" : "机房 IP");
             if (info.Broadcast.HasValue) tip += "\r\n" + (info.Broadcast.Value ? "广播 IP" : "原生 IP");
             if (info.Purity >= 0) tip += "\r\n纯净度：" + info.Purity + "（越高越干净）";
+            else tip += "\r\n纯净度未取到（详情见 代理核心/出口自检.log）";
             tip += "\r\n点击重新检测";
             info.Tip = tip;
             info.Match = string.IsNullOrEmpty(lockedRegion) || info.RegionCn == lockedRegion;
@@ -1484,9 +1635,23 @@ namespace Muse
                 JToken asn = o["asn"];
                 if (asn != null && asn.Type != JTokenType.Null) info.Asn = asn.ToString();
                 JToken fs = o["fraudScore"];
+                double fsVal;
+                bool fsOk = false;
                 if (fs != null && (fs.Type == JTokenType.Integer || fs.Type == JTokenType.Float))
                 {
-                    int score = (int)Math.Round((double)fs);
+                    fsVal = (double)fs;
+                    fsOk = true;
+                }
+                else if (fs != null && fs.Type == JTokenType.String
+                    && double.TryParse((string)fs, System.Globalization.NumberStyles.Any,
+                        System.Globalization.CultureInfo.InvariantCulture, out fsVal))
+                {
+                    fsOk = true;   // 接口偶尔把分数发成字符串，兼容掉
+                }
+                else fsVal = 0;
+                if (fsOk)
+                {
+                    int score = (int)Math.Round(fsVal);
                     if (score < 0) score = 0;
                     if (score > 100) score = 100;
                     info.Purity = 100 - score;
@@ -1567,33 +1732,89 @@ namespace Muse
             catch { return null; }
         }
 
-        EgressInfo TryIppureIpv4(string locked)
+        // 出口自检失败留日志（代理核心/出口自检.log）：IPv4 重试哪一阶段挂的一眼能看
+        static void EgressLog(string stage, string detail)
         {
             try
             {
+                Directory.CreateDirectory(App.CoreDir());
+                string p = Path.Combine(App.CoreDir(), "出口自检.log");
+                File.AppendAllText(p, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+                    + " [" + stage + "] " + detail + "\r\n", new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        EgressInfo TryIppureIpv4(string locked)
+        {
+            string doh;
+            try
+            {
                 string dohUrl = "https://dns.google/resolve?name=my.ippure.com&type=A";
-                string doh = ProxyCore.FetchViaProxies(dohUrl, "Muse-EgressCheck", 10,
+                doh = ProxyCore.FetchViaProxies(dohUrl, "Muse-EgressCheck", 10,
                     new string[] { "http://127.0.0.1:" + App.CorePort },
                     delegate (HttpClient c) { return c.GetStringAsync(dohUrl).GetAwaiter().GetResult(); });
-                string ip = ParseDohA(doh);
-                if (ip == null) return null;
-                string body = FetchIppureViaIpv4("127.0.0.1", App.CorePort, ip);
-                if (body == null) return null;
-                return ParseIppure(body, locked);
             }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                EgressLog("doh", "DoH 查询失败：" + ex.GetType().Name + " " + ex.Message);
+                return null;
+            }
+            string ip = ParseDohA(doh);
+            if (ip == null)
+            {
+                EgressLog("doh", "DoH 响应无 A 记录");
+                return null;
+            }
+            string body = FetchIppureViaIpv4("127.0.0.1", App.CorePort, ip);
+            if (body == null)
+            {
+                EgressLog(Ipv4FailStage ?? "http", "IPv4 重试失败（目标 " + ip + "）");
+                return null;
+            }
+            EgressInfo info = ParseIppure(body, locked);
+            if (info == null) EgressLog("parse", "IPv4 响应解析失败");
+            return info;
         }
+
+        // IPv6 出口无纯净度时改走 IPv4 再查；结果须是 IPv4、带纯净度、地区与锁定一致才替换
+        EgressInfo RetryIpv4(EgressInfo info, string locked)
+        {
+            EgressInfo info4 = TryIppureIpv4(locked);
+            if (info4 == null) return info;
+            if (info4.Purity < 0)
+            {
+                EgressLog("reject", "IPv4 响应仍无纯净度，保留原出口显示");
+                return info;
+            }
+            if (info4.Ip == null || info4.Ip.IndexOf(':') >= 0)
+            {
+                EgressLog("reject", "重试结果不是 IPv4 出口，保留原出口显示");
+                return info;
+            }
+            if (!string.IsNullOrEmpty(locked) && info4.RegionCn != locked)
+            {
+                EgressLog("reject", "IPv4 出口地区「" + (info4.RegionCn ?? info4.Country)
+                    + "」与锁定「" + locked + "」不符，保留原出口显示");
+                return info;
+            }
+            return info4;
+        }
+
+        // IPv4 重试失败阶段（doh/connect/tls/http），TryIppureIpv4 据此写日志
+        internal static string Ipv4FailStage;
 
         // 经核心代理 CONNECT 到 ippure 的 IPv4 地址、TLS SNI 仍用域名，迫使出口走 IPv4
         // （节点出口是 IPv6 时 ippure 不返回纯净度，IPv4 才返回；2026-12-16 实测确认）
         internal static string FetchIppureViaIpv4(string proxyHost, int proxyPort, string targetIp)
         {
+            Ipv4FailStage = null;
             TcpClient tcp = null;
             try
             {
                 tcp = new TcpClient();
                 IAsyncResult ar = tcp.BeginConnect(proxyHost, proxyPort, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(8000)) return null;
+                if (!ar.AsyncWaitHandle.WaitOne(8000)) { Ipv4FailStage = "connect"; return null; }
                 tcp.EndConnect(ar);
                 NetworkStream ns = tcp.GetStream();
                 ns.ReadTimeout = 8000;
@@ -1602,12 +1823,13 @@ namespace Muse
                     "CONNECT " + targetIp + ":443 HTTP/1.1\r\nHost: " + targetIp + ":443\r\n\r\n");
                 ns.Write(cb, 0, cb.Length);
                 string head = ReadHeaderBlock(ns);
-                if (head == null || head.IndexOf(" 200") < 0) return null;
+                if (head == null || head.IndexOf(" 200") < 0) { Ipv4FailStage = "connect"; return null; }
                 using (SslStream ssl = new SslStream(ns, false))
                 {
                     ssl.ReadTimeout = 8000;
                     ssl.WriteTimeout = 8000;
-                    ssl.AuthenticateAsClient("my.ippure.com");
+                    try { ssl.AuthenticateAsClient("my.ippure.com"); }
+                    catch { Ipv4FailStage = "tls"; return null; }
                     byte[] rb = Encoding.ASCII.GetBytes(
                         "GET /v1/info HTTP/1.1\r\nHost: my.ippure.com\r\nUser-Agent: Muse-EgressCheck\r\n"
                         + "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
@@ -1617,10 +1839,16 @@ namespace Muse
                     byte[] buf = new byte[8192];
                     int n;
                     while ((n = ssl.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
-                    return ExtractHttpBody(Encoding.UTF8.GetString(ms.ToArray()));
+                    string body = ExtractHttpBody(Encoding.UTF8.GetString(ms.ToArray()));
+                    if (body == null) Ipv4FailStage = "http";
+                    return body;
                 }
             }
-            catch { return null; }
+            catch
+            {
+                if (Ipv4FailStage == null) Ipv4FailStage = "http";
+                return null;
+            }
             finally { if (tcp != null) try { tcp.Close(); } catch { } }
         }
 
@@ -1688,15 +1916,15 @@ namespace Muse
             Task.Run(delegate ()
             {
                 string locked = App.GetStr(_settings, "locked_region", "");
-                // 双通道：先 ippure（带纯净度），失败再 ipwho.is 兜底；都只走核心端口
+                // 双通道：先 ippure（带纯净度），失败再 ipwho.is 兜底；都只走核心端口。
+                // 任一通道拿到 IPv6 且无纯净度，都改走 IPv4 再查一次补纯净度。
                 EgressInfo info = TryEgress("https://my.ippure.com/v1/info", locked, true);
-                if (NeedsIpv4Retry(info))
+                if (NeedsIpv4Retry(info)) info = RetryIpv4(info, locked);
+                if (info == null)
                 {
-                    // 出口是 IPv6 时 ippure 不给纯净度，强制 IPv4 再查一次
-                    EgressInfo info4 = TryIppureIpv4(locked);
-                    if (info4 != null && info4.Purity >= 0) info = info4;
+                    info = TryEgress("https://ipwho.is/", locked, false);
+                    if (NeedsIpv4Retry(info)) info = RetryIpv4(info, locked);
                 }
-                if (info == null) info = TryEgress("https://ipwho.is/", locked, false);
                 _egressBusy = false;
                 if (info != null)
                 {
@@ -1742,21 +1970,20 @@ namespace Muse
                     string locked = App.GetStr(_settings, "locked_region", "");
                     if (locked.Length > 0 && App.GetBool(_settings, "auto_failover", true))
                     {
-                        string curRegion = Regions.RegionOf(now);
-                        if (curRegion != null && curRegion != locked)
+                        // now 是嵌套组、叶子地区认不出、或地区不符，都算跑偏（v31 只认地区不符，
+                        // now 落到「自动选择」组时地区为 null，守卫装看不见，出口跳日本）
+                        string leaf;
+                        if (LineDrifted(now, locked, out leaf))
                         {
                             _lineState.Mis++;
                             if (_lineState.Mis >= 2)
                             {
                                 _lineState.Mis = 0;
-                                Tuple<string, int> best = BestNodeInRegion(gname, ginfo["all"] as JArray, now, locked, false);
+                                Tuple<string, int> best = CorrectionTarget(gname, ginfo["all"] as JArray, now, locked);
                                 if (best != null)
                                 {
-                                    ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(gname), "PUT",
-                                        App.NewKVObj("name", best.Item1));
-                                    _lineState.Name = best.Item1;
-                                    _lineState.DelayT = DateTime.Now;
-                                    SetLine(best.Item1 + " " + best.Item2 + "ms");
+                                    SwitchLine(gname, best.Item1);
+                                    SetLine(best.Item2 > 0 ? best.Item1 + " " + best.Item2 + "ms" : best.Item1);
                                     ShowStatus("线路跑出锁定地区，已切回「" + locked + "」：" + best.Item1, 15000);
                                     return;
                                 }

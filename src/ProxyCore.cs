@@ -326,6 +326,13 @@ namespace Muse
                     text = "external-controller: 127.0.0.1:" + App.CtrlPort + "\r\n" + text;
                 if (!text.Contains("secret:"))
                     text = "secret: " + App.CoreSecret + "\r\n" + text;
+                // 组选择持久化（同生成配置）：已有 store-selected 行改 true，没有就补 profile 段
+                if (Regex.IsMatch(text, "(?m)^\\s*store-selected:.*$"))
+                    text = Regex.Replace(text, "(?m)^(\\s*store-selected:).*$", "$1 true");
+                else if (Regex.IsMatch(text, "(?m)^profile:.*$"))
+                    text = new Regex("(?m)^(profile:.*)$").Replace(text, "$1\r\n  store-selected: true", 1);
+                else
+                    text = text.TrimEnd() + "\r\nprofile:\r\n  store-selected: true\r\n";
                 File.WriteAllText(cfg, text, new UTF8Encoding(false));
             }
             catch { }
@@ -650,6 +657,11 @@ namespace Muse
             bas["external-controller"] = "127.0.0.1:" + App.CtrlPort;
             bas["secret"] = App.CoreSecret;
             bas["allow-lan"] = false;
+            // 组选择持久化：不写的话核心重启后策略组落回默认（常是「自动选择」），出口跳区
+            object profObj;
+            var prof = bas.TryGetValue("profile", out profObj) ? profObj as Dictionary<object, object> : null;
+            if (prof == null) { prof = new Dictionary<object, object>(); bas["profile"] = prof; }
+            prof["store-selected"] = true;
             Directory.CreateDirectory(App.CoreDir());
             string tmp = Path.Combine(App.CoreDir(), "config.yaml." + Process.GetCurrentProcess().Id + ".tmp");
             string yaml = new SerializerBuilder().DisableAliases().Build().Serialize(bas);

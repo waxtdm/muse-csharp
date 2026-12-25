@@ -76,12 +76,9 @@ namespace Muse
                         string c = Path.Combine(d, "缓存");
                         if (Directory.Exists(c)) { try { Directory.Delete(c, true); } catch { } }
                     }
-                    try
-                    {
-                        string db = Path.Combine(App.CoreDir(), "cache.db");
-                        if (File.Exists(db)) File.Delete(db);
-                    }
-                    catch { }
+                    // 核心 cache.db 不删：store-selected 的组选择存在里面，删了更新重启后
+                    // 策略组会落回配置默认（常是「自动选择」组），出口直接跳出锁定地区。
+                    // 就算选择丢了，启动恢复（RestoreLockedLine）也会在加载页面前纠偏。
                     Directory.CreateDirectory(App.DataRoot());
                     File.WriteAllText(marker, App.ShellVersion);
                 }

@@ -17,6 +17,7 @@ namespace Muse
         TextBox _search;
         Label _title;
         string _gname = "";
+        Dictionary<string, string> _types = new Dictionary<string, string>();
         readonly List<Tuple<string, string>> _reals = new List<Tuple<string, string>>(); // (显示, 真名；真名 null = 分组头)
 
         public NodePickerDialog(MainForm main, JObject settings)
@@ -103,18 +104,28 @@ namespace Muse
                         App.NewKVObj("name", choice));
                     BeginInvoke(new Action(delegate
                     {
-                        string locked = Regions.RegionOf(choice) ?? "";
-                        App.Set(_settings, "locked_region", locked);
+                        // 选组（如「自动选择」）或认不出地区的线路时，绝不清 locked_region/sticky：
+                        // v31 前一选组就把锁清了，守卫失效、出口跳区。锁保留，守卫会切回区内。
+                        string locked = Regions.RegionOf(choice);
+                        string prevLocked = App.GetStr(_settings, "locked_region", "");
+                        if (locked != null)
+                        {
+                            App.Set(_settings, "locked_region", locked);
+                            App.Set(_settings, "sticky_node", choice);
+                        }
                         App.Set(_settings, "locked_group", gname);
-                        App.Set(_settings, "sticky_node", choice);
                         App.SaveSettings(_settings);
                         _main.OnNodePicked(choice);
                         DialogResult = DialogResult.OK;
                         Close();
                         string note = App.CoreInUse ? "" : "\r\n（浏览器要等保存并重启后才走核心）";
-                        string lockNote = locked.Length > 0
-                            ? "\r\n已锁定地区：" + locked + "（失效时只在此地区内自动切换）"
-                            : "\r\n这条线路认不出地区，自动切换不会跨区乱切";
+                        string lockNote;
+                        if (locked != null)
+                            lockNote = "\r\n已锁定地区：" + locked + "（失效时只在此地区内自动切换）";
+                        else if (prevLocked.Length > 0)
+                            lockNote = "\r\n这条线路认不出地区，锁定地区「" + prevLocked + "」保留，守卫会切回区内线路";
+                        else
+                            lockNote = "\r\n这条线路认不出地区，自动切换不会跨区乱切";
                         MessageBox.Show(_main, "当前线路：" + choice + note + lockNote, "已切换",
                             MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }));
@@ -161,7 +172,21 @@ namespace Muse
                         }));
                         return;
                     }
-                    Tuple<string, JObject> g = Regions.MainSelectorGroup();
+                    // 优先用户锁定时的组，和 MainForm.GetMainGroup 同口径
+                    Tuple<string, JObject> g = null;
+                    string lockedGroup = App.GetStr(_settings, "locked_group", "");
+                    if (!string.IsNullOrEmpty(lockedGroup))
+                    {
+                        try
+                        {
+                            JToken t = ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(lockedGroup));
+                            JObject info = t as JObject;
+                            if (info != null && (string)info["type"] == "Selector")
+                                g = Tuple.Create(lockedGroup, info);
+                        }
+                        catch { }
+                    }
+                    if (g == null) g = Regions.MainSelectorGroup();
                     if (g.Item1 == null)
                     {
                         BeginInvoke(new Action(delegate
@@ -198,7 +223,8 @@ namespace Muse
                         }
                     }
                     catch { delays.Clear(); }
-                    var types = new Dictionary<string, string>();
+                    var types = _types;
+                    types.Clear();
                     try
                     {
                         JToken pr = ProxyCore.CoreApi("/proxies");
