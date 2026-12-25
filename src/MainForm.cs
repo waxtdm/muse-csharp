@@ -2392,8 +2392,6 @@ namespace Muse
         {
             public string Name;
             public string Value;
-            public string Domain;
-            public string Path;
         }
 
         internal static List<string> QuotaCookieUris(string viewSource)
@@ -2414,7 +2412,9 @@ namespace Muse
             return uris;
         }
 
-        // 合并多 URI 读到的 Cookie：只留 muse.ai 域，去重（同名同域同路径留一份）
+        // 合并多 URI 读到的 Cookie（v37 修）：只按名字去重，不做域名过滤——
+        // GetCookiesAsync(uri) 本身已按 muse.ai 地址限定范围；v35/v36 读 c.Domain/c.Path
+        // 在真机抛 NotImplementedException，14 个 Cookie 全被异常吞掉。
         internal static string BuildCookieHeader(List<CookieEntry> entries)
         {
             var seen = new HashSet<string>();
@@ -2422,10 +2422,7 @@ namespace Muse
             foreach (CookieEntry e in entries)
             {
                 if (e == null || string.IsNullOrEmpty(e.Name)) continue;
-                string dom = (e.Domain ?? "").TrimStart('.').ToLowerInvariant();
-                if (dom != "muse.ai" && !dom.EndsWith(".muse.ai")) continue;
-                string key = e.Name + "|" + dom + "|" + (e.Path ?? "");
-                if (!seen.Add(key)) continue;
+                if (!seen.Add(e.Name)) continue;
                 parts.Add(e.Name + "=" + (e.Value ?? ""));
             }
             return string.Join("; ", parts.ToArray());
@@ -2446,54 +2443,61 @@ namespace Muse
             if (idx >= uris.Count)
             {
                 string header = BuildCookieHeader(entries);
-                if (header.Length == 0)
-                {
-                    var names = new List<string>();
-                    foreach (CookieEntry e in entries)
-                        names.Add(e.Name + "@" + e.Domain + e.Path);
-                    QuotaLog(account, "Cookie 读取为空："
-                        + string.Join("；", diag.ToArray())
-                        + "；共读到 " + entries.Count + " 个"
-                        + (names.Count > 0
-                            ? "（" + string.Join(", ", names.ToArray()) + "）" : ""));
-                }
+                var names = new List<string>();
+                var seenNames = new HashSet<string>();
+                foreach (CookieEntry e in entries)
+                    if (seenNames.Add(e.Name)) names.Add(e.Name);
+                QuotaLog(account, "Cookie 读取："
+                    + string.Join("；", diag.ToArray())
+                    + "；合并前 " + entries.Count + " 个，去重后 " + names.Count + " 个"
+                    + (names.Count > 0
+                        ? "（" + string.Join(", ", names.ToArray()) + "）" : ""));
                 done(header);
                 return;
             }
             string uri = uris[idx];
-            try
+            // GetCookiesAsync 必须在 UI 线程调（v35/v36 在 ContinueWith 线程池里调后续 URI，
+            // 真机抛 InvalidOperationException）；每步都切回 UI 线程再发下一查。
+            Ui(delegate
             {
-                core.CookieManager.GetCookiesAsync(uri)
-                    .ContinueWith(delegate (Task<List<CoreWebView2Cookie>> t)
-                    {
-                        try
+                try
+                {
+                    core.CookieManager.GetCookiesAsync(uri)
+                        .ContinueWith(delegate (Task<List<CoreWebView2Cookie>> t)
                         {
-                            List<CoreWebView2Cookie> list = t.Result;
-                            diag.Add(uri + "→" + list.Count + "个");
-                            foreach (CoreWebView2Cookie c in list)
+                            try
                             {
-                                entries.Add(new CookieEntry
+                                List<CoreWebView2Cookie> list = t.Result;
+                                diag.Add(uri + "→" + list.Count + "个");
+                                foreach (CoreWebView2Cookie c in list)
                                 {
-                                    Name = c.Name,
-                                    Value = c.Value,
-                                    Domain = c.Domain,
-                                    Path = c.Path
-                                });
+                                    // 只读 Name/Value：Domain/Path 在真机抛
+                                    // NotImplementedException（v35/v36 全灭根因）
+                                    try
+                                    {
+                                        entries.Add(new CookieEntry
+                                        {
+                                            Name = c.Name,
+                                            Value = c.Value
+                                        });
+                                    }
+                                    catch { }
+                                }
                             }
-                        }
-                        catch (Exception ex)
-                        {
-                            diag.Add(uri + "→异常" + ex.GetType().Name);
-                        }
-                        ReadQuotaCookiesStep(account, core, uris, idx + 1,
-                            entries, diag, done);
-                    });
-            }
-            catch (Exception ex)
-            {
-                diag.Add(uri + "→异常" + ex.GetType().Name);
-                ReadQuotaCookiesStep(account, core, uris, idx + 1, entries, diag, done);
-            }
+                            catch (Exception ex)
+                            {
+                                diag.Add(uri + "→异常" + ex.GetType().Name);
+                            }
+                            ReadQuotaCookiesStep(account, core, uris, idx + 1,
+                                entries, diag, done);
+                        });
+                }
+                catch (Exception ex)
+                {
+                    diag.Add(uri + "→异常" + ex.GetType().Name);
+                    ReadQuotaCookiesStep(account, core, uris, idx + 1, entries, diag, done);
+                }
+            });
         }
 
         void SetQuotaError(string account, string error)

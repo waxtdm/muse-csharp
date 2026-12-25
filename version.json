@@ -1,4 +1,4 @@
 {
-  "version": "1.0.36",
-  "notes": "账号卡片右键菜单：改名（只改显示名，数据目录和登录态不动，标题/提示同步新名字）、上移/下移调整账号顺序（落盘保存，重启保持）。含 v35 额度 Cookie 读取修复。"
+  "version": "1.0.37",
+  "notes": "再修额度 Cookie 读取：真机诊断显示读到 14 个 Cookie 却被异常吞掉——读 Cookie 的 Domain/Path 属性抛 NotImplementedException，且后续 URI 在线程池里调 GetCookiesAsync 抛 InvalidOperationException。改只读 Name/Value、按名字去重、每步切回 UI 线程调用；额度.log 记合并前/去重后个数与 Cookie 名。含 v36 改名/排序。"
 }
