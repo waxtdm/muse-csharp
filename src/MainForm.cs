@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -50,6 +51,15 @@ namespace Muse
         System.Windows.Forms.Timer _clockTimer, _nodeTimer, _lineTimer, _guardTimer, _spaceTimer, _cacheTimer, _optTimer;
         bool _egressBusy = false;   // 出口自检进行中（防重入）
         int _egressAutoTries = 0;   // 启动自检失败重试次数
+        // 额度显示（v33）：每账号一份，按钮上显示剩余百分比，悬停看详情
+        readonly Dictionary<string, QuotaInfo> _quotas = new Dictionary<string, QuotaInfo>();
+        readonly HashSet<string> _quotaBusy = new HashSet<string>();
+        readonly Dictionary<string, DateTime> _quotaAttempt = new Dictionary<string, DateTime>();
+        readonly Dictionary<string, DateTime> _quotaHintAt = new Dictionary<string, DateTime>();
+        readonly Dictionary<string, int> _quotaRetries = new Dictionary<string, int>();
+        ToolTip _quotaTip;
+        System.Windows.Forms.Timer _quotaTimer;
+        string _quotaActionId;   // Server Action id，失效时抓首页 JS 自愈并落盘
         bool _flushedLogin = false; // 退出落盘只做一次
         bool _loadPromptDone = false;
         NotifyIcon _tray;
@@ -296,6 +306,13 @@ namespace Muse
             _optTimer.Tick += delegate { OptimizeLine(); };
             _optTimer.Start();
 
+            // 额度：每 15 分钟静默同步全部账号（启动全量在 AfterShown， 切号刷当前号在 SwitchTo）
+            _quotaTip = new ToolTip();
+            _quotaTimer = new System.Windows.Forms.Timer();
+            _quotaTimer.Interval = 15 * 60 * 1000;
+            _quotaTimer.Tick += delegate { RefreshAllQuotas(); };
+            _quotaTimer.Start();
+
             CheckAccountClash();
             Shown += delegate
             {
@@ -324,6 +341,8 @@ namespace Muse
         {
             // 启动后查一次真实出口（走核心端口测），核心没起来就隔一会重试两次
             App.OneShot(8000, delegate { EgressCheck(false); });
+            // 启动全量刷额度（等各账号视图预热出 Cookie 再取，取不到会自动重试几次）
+            App.OneShot(12000, delegate { RefreshAllQuotas(); });
             SwitchTo(_accounts[0]);
             PrewarmNext(1);
             if (_launchedGuess)
@@ -503,6 +522,7 @@ namespace Muse
                 b.Click += delegate { SwitchTo(n); };
                 _bar.Controls.Add(b);
                 _accButtons[n] = b;
+                UpdateQuotaButton(n);
             }
             UpdateLineLabel();
         }
@@ -897,6 +917,7 @@ namespace Muse
                 kv.Value.BackColor = kv.Key == name ? Color.LightSteelBlue : SystemColors.Control;
             }
             Text = "Muse - " + name;
+            RefreshQuota(name, false);   // 切号刷当前号额度（新鲜/刚试过会自动跳过）
         }
 
         async void CreateViewAsync(string name)
@@ -950,7 +971,12 @@ namespace Muse
                         || u.AbsolutePath.Contains("/sign-in") || u.AbsolutePath.Contains("/signin");
                     if (e.IsSuccess && u.Host.EndsWith("muse.ai") && !isLogin)
                     {
-                        if (!ls.WasIn) TouchCookies(core);   // 刚登录进来，读一次 Cookie 促使写盘
+                        if (!ls.WasIn)
+                        {
+                            TouchCookies(core);   // 刚登录进来，读一次 Cookie 促使写盘
+                            string acc = ls.Account;
+                            App.OneShot(3000, delegate { RefreshQuota(acc, true); });
+                        }
                         ls.WasIn = true;
                         ls.DropNoted = false;
                     }
@@ -1950,6 +1976,522 @@ namespace Muse
                     }
                 }
             });
+        }
+
+        // ===== 额度显示（v33）=====
+        // 取数走 muse.ai 的 Next.js Server Action fetchSubscriptionAction：
+        // POST / 带 next-action 头 + 该账号 Cookie 鉴权，响应 RSC 文本流里找 subscription 节点。
+        // action_id 硬编码默认值，失效时抓首页 JS 搜 createServerReference 自愈并落盘。
+        // 请求经核心端口 17890 发（和页面同一出口，锁区不变）；只借接口思路，自行实现。
+        internal static string QuotaBaseUrl = "https://muse.ai";
+        const string DefaultQuotaActionId = "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63";
+
+        internal class QuotaInfo
+        {
+            public string Account;
+            public int? Remaining;      // 剩余百分比 0-100，null = 没取到/无限
+            public bool Unlimited;
+            public string Plan;         // 套餐名（Plus/订阅版/免费版…）
+            public string State;        // usage.state
+            public string QuotaStatus;  // NORMAL/LOW/DEPLETED
+            public DateTime? ResetsAt;  // 本地时间
+            public double? TopupBalance;
+            public double? TopupTotal;
+            public DateTime FetchedAt;
+            public string Error;        // null = 取数成功
+        }
+
+        internal static string QuotaButtonText(string account, QuotaInfo info)
+        {
+            if (info == null) return account + " 额度…";
+            if (info.Unlimited) return account + " 无限";
+            if (info.Remaining.HasValue) return account + " 剩" + info.Remaining.Value + "%";
+            return account + " 额度未取到";
+        }
+
+        internal static string QuotaTipText(string account, QuotaInfo info)
+        {
+            if (info == null) return "账号「" + account + "」额度正在取…";
+            var sb = new StringBuilder();
+            sb.Append("账号「").Append(account).Append("」");
+            if (!string.IsNullOrEmpty(info.Plan)) sb.Append(" · ").Append(info.Plan);
+            if (info.Unlimited) sb.Append("\r\n无限额度");
+            else if (info.Remaining.HasValue)
+                sb.Append("\r\n剩余 ").Append(info.Remaining.Value).Append("%（已用 ")
+                  .Append(100 - info.Remaining.Value).Append("%）");
+            else sb.Append("\r\n额度未取到").Append(string.IsNullOrEmpty(info.Error) ? "" : "：" + info.Error);
+            if (info.ResetsAt.HasValue)
+                sb.Append("\r\n重置：").Append(info.ResetsAt.Value.ToString("MM-dd HH:mm"))
+                  .Append("（").Append(ResetCountdown(info.ResetsAt.Value)).Append("）");
+            if (info.TopupBalance.HasValue)
+            {
+                sb.Append("\r\n加量包余额：").Append(info.TopupBalance.Value.ToString("0.##"));
+                if (info.TopupTotal.HasValue) sb.Append(" / ").Append(info.TopupTotal.Value.ToString("0.##"));
+            }
+            sb.Append("\r\n更新于 ").Append(info.FetchedAt.ToString("HH:mm:ss"));
+            return sb.ToString();
+        }
+
+        static string ResetCountdown(DateTime resetsAt)
+        {
+            TimeSpan d = resetsAt - DateTime.Now;
+            if (d.TotalMinutes <= 1) return "即将重置";
+            if (d.TotalMinutes < 60) return "约 " + (int)Math.Ceiling(d.TotalMinutes) + " 分钟后";
+            if (d.TotalHours < 24) return "约 " + (int)Math.Round(d.TotalHours) + " 小时后";
+            return "约 " + (int)Math.Round(d.TotalDays) + " 天后";
+        }
+
+        void UpdateQuotaButton(string account)
+        {
+            Button b;
+            if (!_accButtons.TryGetValue(account, out b)) return;
+            QuotaInfo info;
+            _quotas.TryGetValue(account, out info);
+            b.Text = QuotaButtonText(account, info);
+            if (_quotaTip != null) _quotaTip.SetToolTip(b, QuotaTipText(account, info));
+        }
+
+        void RefreshAllQuotas()
+        {
+            int i = 0;
+            foreach (string name in _accounts)
+            {
+                string n = name;
+                int delay = i * 1000;   // 错开 1 秒一个，免得几个号同一瞬间打过去
+                if (delay == 0) RefreshQuota(n, true);
+                else App.OneShot(delay, delegate { RefreshQuota(n, true); });
+                i++;
+            }
+        }
+
+        void RefreshQuota(string account, bool force)
+        {
+            if (account == null || _quotaBusy.Contains(account)) return;
+            DateTime last;
+            if (!force && _quotaAttempt.TryGetValue(account, out last)
+                && (DateTime.Now - last).TotalSeconds < 60) return;
+            QuotaInfo cur;
+            if (!force && _quotas.TryGetValue(account, out cur) && cur.Error == null
+                && (DateTime.Now - cur.FetchedAt).TotalMinutes < 5) return;
+            if (!App.CoreInUse)
+            {
+                SetQuotaError(account, "内置代理未启用");
+                return;
+            }
+            WebView2 view;
+            _views.TryGetValue(account, out view);
+            CoreWebView2 core = null;
+            try { core = view == null ? null : view.CoreWebView2; } catch { }
+            if (core == null)
+            {
+                // 视图还没预热好，等一会重试（最多 6 次），别把「未打开」误报成额度没了
+                int tries;
+                _quotaRetries.TryGetValue(account, out tries);
+                if (tries < 6)
+                {
+                    _quotaRetries[account] = tries + 1;
+                    App.OneShot(10000, delegate { RefreshQuota(account, true); });
+                }
+                else SetQuotaError(account, "账号页面还没打开");
+                return;
+            }
+            _quotaRetries[account] = 0;
+            _quotaBusy.Add(account);
+            _quotaAttempt[account] = DateTime.Now;
+            try
+            {
+                core.CookieManager.GetCookiesAsync("https://muse.ai")
+                    .ContinueWith(delegate (Task<List<CoreWebView2Cookie>> done)
+                    {
+                        string cookie = "";
+                        try
+                        {
+                            var parts = new List<string>();
+                            foreach (CoreWebView2Cookie c in done.Result)
+                                parts.Add(c.Name + "=" + c.Value);
+                            cookie = string.Join("; ", parts.ToArray());
+                        }
+                        catch { }
+                        if (cookie.Length == 0)
+                        {
+                            Ui(delegate
+                            {
+                                _quotaBusy.Remove(account);
+                                SetQuotaError(account, "没读到登录 Cookie（可能还没登录）");
+                            });
+                            return;
+                        }
+                        Task.Run(delegate ()
+                        {
+                            QuotaInfo info = FetchQuota(account, cookie);
+                            Ui(delegate
+                            {
+                                _quotaBusy.Remove(account);
+                                _quotas[account] = info;
+                                UpdateQuotaButton(account);
+                                MaybeQuotaHint();
+                            });
+                        });
+                    });
+            }
+            catch
+            {
+                _quotaBusy.Remove(account);
+                SetQuotaError(account, "读 Cookie 失败");
+            }
+        }
+
+        void SetQuotaError(string account, string error)
+        {
+            _quotas[account] = new QuotaInfo
+            {
+                Account = account,
+                Error = error,
+                FetchedAt = DateTime.Now
+            };
+            UpdateQuotaButton(account);
+            QuotaLog(account, error);
+        }
+
+        static void QuotaLog(string account, string detail)
+        {
+            try
+            {
+                Directory.CreateDirectory(App.CoreDir());
+                File.AppendAllText(Path.Combine(App.CoreDir(), "额度.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [" + account + "] " + detail + "\r\n",
+                    new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // 当前号额度耗尽/过低时提示可切到余量最多的号（只提示，不自动切）
+        void MaybeQuotaHint()
+        {
+            if (_currentAccount == null) return;
+            QuotaInfo cur;
+            if (!_quotas.TryGetValue(_currentAccount, out cur) || cur.Unlimited
+                || !cur.Remaining.HasValue || cur.Remaining.Value > 10) return;
+            string bestName = null;
+            int bestRem = -1;
+            foreach (KeyValuePair<string, QuotaInfo> kv in _quotas)
+            {
+                if (kv.Key == _currentAccount) continue;
+                int rem = kv.Value.Unlimited ? 101
+                    : kv.Value.Remaining.HasValue ? kv.Value.Remaining.Value : -1;
+                if (rem > bestRem) { bestRem = rem; bestName = kv.Key; }
+            }
+            if (bestName == null || bestRem <= cur.Remaining.Value + 10) return;
+            DateTime lastHint;
+            if (_quotaHintAt.TryGetValue(_currentAccount, out lastHint)
+                && (DateTime.Now - lastHint).TotalHours < 1) return;
+            _quotaHintAt[_currentAccount] = DateTime.Now;
+            ShowStatus("账号「" + _currentAccount + "」额度只剩 " + cur.Remaining.Value
+                + "%，账号「" + bestName + "」还剩 " + (bestRem > 100 ? "无限" : bestRem + "%")
+                + "，可切过去用", 20000);
+        }
+
+        string CurrentQuotaActionId()
+        {
+            if (!string.IsNullOrEmpty(_quotaActionId)) return _quotaActionId;
+            string saved = App.GetStr(_settings, "quota_action_id", "");
+            _quotaActionId = saved.Length > 0 ? saved : DefaultQuotaActionId;
+            return _quotaActionId;
+        }
+
+        QuotaInfo FetchQuota(string account, string cookie)
+        {
+            try
+            {
+                string id = CurrentQuotaActionId();
+                QuotaInfo info = PostQuotaAction(account, cookie, id);
+                if (info != null) return info;
+                // action_id 可能随站点发版失效：抓首页 JS 找新 id 再试一次
+                string fresh = DiscoverQuotaActionId(cookie);
+                if (!string.IsNullOrEmpty(fresh) && fresh != id)
+                {
+                    _quotaActionId = fresh;
+                    App.Set(_settings, "quota_action_id", fresh);
+                    App.SaveSettings(_settings);
+                    QuotaLog(account, "action_id 已自愈更新");
+                    info = PostQuotaAction(account, cookie, fresh);
+                    if (info != null) return info;
+                }
+                return new QuotaInfo
+                {
+                    Account = account,
+                    Error = "接口没返回额度（可能登录过期或接口变更）",
+                    FetchedAt = DateTime.Now
+                };
+            }
+            catch (Exception ex)
+            {
+                QuotaLog(account, "取额度失败：" + ex.GetType().Name + " " + ex.Message);
+                return new QuotaInfo
+                {
+                    Account = account,
+                    Error = "请求失败（核心或网络不通）",
+                    FetchedAt = DateTime.Now
+                };
+            }
+        }
+
+        HttpClient QuotaHttpClient()
+        {
+            var h = new HttpClientHandler();
+            h.UseProxy = true;
+            h.Proxy = new WebProxy("http://127.0.0.1:" + App.CorePort);
+            h.UseCookies = false;
+            h.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            var c = new HttpClient(h);
+            c.Timeout = TimeSpan.FromSeconds(15);
+            return c;
+        }
+
+        void AddQuotaHeaders(HttpRequestMessage req, string cookie)
+        {
+            req.Headers.TryAddWithoutValidation("Cookie", cookie);
+            req.Headers.TryAddWithoutValidation("Origin", QuotaBaseUrl);
+            req.Headers.TryAddWithoutValidation("Referer", QuotaBaseUrl + "/");
+            req.Headers.TryAddWithoutValidation("User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36");
+        }
+
+        QuotaInfo PostQuotaAction(string account, string cookie, string actionId)
+        {
+            using (HttpClient c = QuotaHttpClient())
+            using (var req = new HttpRequestMessage(HttpMethod.Post, QuotaBaseUrl + "/"))
+            {
+                AddQuotaHeaders(req, cookie);
+                req.Headers.TryAddWithoutValidation("Accept", "text/x-component");
+                req.Headers.TryAddWithoutValidation("next-action", actionId);
+                req.Content = new StringContent("[{\"includeAgreement\":true}]",
+                    Encoding.UTF8, "text/plain");
+                using (HttpResponseMessage resp = c.SendAsync(req).GetAwaiter().GetResult())
+                {
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        QuotaLog(account, "额度接口 HTTP " + (int)resp.StatusCode);
+                        return null;
+                    }
+                    string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                    return ParseQuotaResponse(body, account);
+                }
+            }
+        }
+
+        string DiscoverQuotaActionId(string cookie)
+        {
+            try
+            {
+                using (HttpClient c = QuotaHttpClient())
+                {
+                    string html;
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, QuotaBaseUrl + "/"))
+                    {
+                        AddQuotaHeaders(req, cookie);
+                        using (HttpResponseMessage resp = c.SendAsync(req).GetAwaiter().GetResult())
+                        {
+                            if (!resp.IsSuccessStatusCode) return null;
+                            html = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                        }
+                    }
+                    foreach (string path in ExtractScriptPaths(html))
+                    {
+                        try
+                        {
+                            using (var req = new HttpRequestMessage(HttpMethod.Get, QuotaBaseUrl + path))
+                            {
+                                AddQuotaHeaders(req, cookie);
+                                using (HttpResponseMessage resp = c.SendAsync(req).GetAwaiter().GetResult())
+                                {
+                                    if (!resp.IsSuccessStatusCode) continue;
+                                    string js = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                                    string id = ExtractQuotaActionId(js);
+                                    if (!string.IsNullOrEmpty(id)) return id;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        internal static List<string> ExtractScriptPaths(string html)
+        {
+            var paths = new List<string>();
+            if (string.IsNullOrEmpty(html)) return paths;
+            int pos = 0;
+            while (pos < html.Length && paths.Count < 12)
+            {
+                int idx = html.IndexOf("/_next/static/", pos, StringComparison.Ordinal);
+                if (idx < 0) break;
+                int end = idx;
+                while (end < html.Length && html[end] != '"' && html[end] != '\'')
+                    end++;
+                string path = html.Substring(idx, end - idx);
+                if (path.EndsWith(".js") && !paths.Contains(path)) paths.Add(path);
+                pos = end;
+            }
+            return paths;
+        }
+
+        internal static string ExtractQuotaActionId(string js)
+        {
+            if (string.IsNullOrEmpty(js)) return null;
+            int pos = js.IndexOf("fetchSubscriptionAction", StringComparison.Ordinal);
+            if (pos < 0) return null;
+            int start = Math.Max(0, pos - 220);
+            string slice = js.Substring(start, pos - start);
+            int refIdx = slice.LastIndexOf("createServerReference", StringComparison.Ordinal);
+            if (refIdx > 0) slice = slice.Substring(refIdx);
+            string[] parts = slice.Split('"');
+            for (int i = parts.Length - 1; i >= 0; i--)
+            {
+                string p = parts[i];
+                if (p.Length < 32 || p.Length > 64) continue;
+                bool hex = true;
+                foreach (char ch in p)
+                {
+                    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))
+                    { hex = false; break; }
+                }
+                if (hex) return p;
+            }
+            return null;
+        }
+
+        // RSC 文本流：每行「序号:JSON」，逐行解析后递归找 subscription 节点
+        internal static QuotaInfo ParseQuotaResponse(string body, string account)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            foreach (string line in body.Split('\n'))
+            {
+                string t = line.Trim();
+                int brace = t.IndexOf('{');
+                int bracket = t.IndexOf('[');
+                int start = brace < 0 ? bracket : bracket < 0 ? brace : Math.Min(brace, bracket);
+                if (start < 0) continue;
+                JToken tok;
+                try { tok = JToken.Parse(t.Substring(start)); }
+                catch { continue; }
+                QuotaInfo info = FindQuotaInValue(tok, account, 0);
+                if (info != null) return info;
+            }
+            return null;
+        }
+
+        static QuotaInfo FindQuotaInValue(JToken tok, string account, int depth)
+        {
+            if (tok == null || depth > 6) return null;
+            JObject obj = tok as JObject;
+            if (obj != null)
+            {
+                JObject sub = obj["subscription"] as JObject;
+                if (sub != null && sub["usage"] is JObject)
+                {
+                    QuotaInfo hit = MapQuota(sub, account);
+                    if (hit != null) return hit;
+                }
+                if (obj["usage"] is JObject)
+                {
+                    QuotaInfo hit = MapQuota(obj, account);
+                    if (hit != null) return hit;
+                }
+                foreach (JProperty p in obj.Properties())
+                {
+                    QuotaInfo hit = FindQuotaInValue(p.Value, account, depth + 1);
+                    if (hit != null) return hit;
+                }
+            }
+            JArray arr = tok as JArray;
+            if (arr != null)
+            {
+                foreach (JToken child in arr)
+                {
+                    QuotaInfo hit = FindQuotaInValue(child, account, depth + 1);
+                    if (hit != null) return hit;
+                }
+            }
+            return null;
+        }
+
+        static double? QuotaNum(JObject o, params string[] keys)
+        {
+            foreach (string k in keys)
+            {
+                JToken t = o[k];
+                if (t == null) continue;
+                if (t.Type == JTokenType.Integer || t.Type == JTokenType.Float) return (double)t;
+                double v;
+                if (t.Type == JTokenType.String
+                    && double.TryParse((string)t, System.Globalization.NumberStyles.Any,
+                        System.Globalization.CultureInfo.InvariantCulture, out v))
+                    return v;
+            }
+            return null;
+        }
+
+        static string QuotaStr(JObject o, params string[] keys)
+        {
+            foreach (string k in keys)
+            {
+                JToken t = o[k];
+                if (t != null && t.Type == JTokenType.String)
+                {
+                    string s = ((string)t).Trim();
+                    if (s.Length > 0) return s;
+                }
+            }
+            return null;
+        }
+
+        static QuotaInfo MapQuota(JObject s, string account)
+        {
+            JObject u = s["usage"] as JObject;
+            if (u == null) return null;
+            bool hasKeys = u["state"] != null || u["percentUsed"] != null || u["percent_used"] != null
+                || u["quotaStatus"] != null || u["quota_status"] != null;
+            if (!hasKeys) return null;
+            var info = new QuotaInfo();
+            info.Account = account;
+            info.FetchedAt = DateTime.Now;
+            info.State = QuotaStr(u, "state");
+            info.QuotaStatus = QuotaStr(u, "quotaStatus", "quota_status");
+            string subType = QuotaStr(s, "subscriptionType", "subscription_type");
+            JObject tier = s["tier"] as JObject;
+            info.Plan = QuotaStr(s, "usageRowLabel", "usage_row_label")
+                ?? (tier == null ? null : QuotaStr(tier, "name"))
+                ?? (subType == "PAID" ? "订阅版"
+                    : subType == "COMPLIMENTARY" ? "赠送版"
+                    : subType == "FREE" ? "免费版" : "基础额度");
+            if (info.State == "UNLIMITED") info.Unlimited = true;
+            else
+            {
+                double? pct = QuotaNum(u, "percentUsed", "percent_used");
+                if (pct.HasValue && !double.IsNaN(pct.Value) && !double.IsInfinity(pct.Value))
+                {
+                    int used = (int)Math.Round(pct.Value);
+                    if (used < 0) used = 0;
+                    if (used > 100) used = 100;
+                    info.Remaining = 100 - used;
+                }
+                else if (info.QuotaStatus == "DEPLETED") info.Remaining = 0;
+                else info.Error = "响应里没有额度百分比";
+            }
+            double? resets = QuotaNum(u, "resetsAt", "resets_at");
+            if (resets.HasValue && resets.Value > 1000000000)
+            {
+                double secs = resets.Value > 100000000000 ? resets.Value / 1000.0 : resets.Value;
+                info.ResetsAt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                    .AddSeconds(secs).ToLocalTime();
+            }
+            info.TopupBalance = QuotaNum(s, "topupBalance", "topup_balance");
+            info.TopupTotal = QuotaNum(s, "topupTotal", "topup_total");
+            return info;
         }
 
         void PollLine()
