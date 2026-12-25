@@ -1698,7 +1698,7 @@ namespace Muse
         {
             try
             {
-                var t = core.CookieManager.GetCookiesAsync("https://muse.ai");
+                var t = core.CookieManager.GetCookiesAsync("https://muse.ai/app");
                 t.ContinueWith(delegate (Task<List<CoreWebView2Cookie>> done)
                 {
                     try { var x = done.Result; } catch { }
@@ -2245,46 +2245,141 @@ namespace Muse
             _quotaRetries[account] = 0;
             _quotaBusy.Add(account);
             _quotaAttempt[account] = DateTime.Now;
+            string viewSource = null;
+            try { viewSource = view.Source == null ? null : view.Source.ToString(); } catch { }
+            ReadQuotaCookies(account, core, viewSource, delegate (string cookie)
+            {
+                if (cookie.Length == 0)
+                {
+                    Ui(delegate
+                    {
+                        _quotaBusy.Remove(account);
+                        SetQuotaError(account, "没读到登录 Cookie（详情见额度.log）");
+                    });
+                    return;
+                }
+                Task.Run(delegate ()
+                {
+                    QuotaInfo info = FetchQuota(account, cookie);
+                    Ui(delegate
+                    {
+                        _quotaBusy.Remove(account);
+                        _quotas[account] = info;
+                        UpdateQuotaCard(account);
+                        MaybeQuotaHint();
+                    });
+                });
+            });
+        }
+
+        // Cookie 读取（v35 修）：会话 Cookie 可能挂在 /app 路径或 www 子域下，
+        // 只查 https://muse.ai（路径 /）会一个都读不到（v34 真机五号全灭就是这个）。
+        // 改成多 URI 逐个查、合并去重；读不到时日志写明每个 URI 返回几个、读到哪些名字。
+        internal class CookieEntry
+        {
+            public string Name;
+            public string Value;
+            public string Domain;
+            public string Path;
+        }
+
+        internal static List<string> QuotaCookieUris(string viewSource)
+        {
+            var uris = new List<string>();
+            if (!string.IsNullOrEmpty(viewSource) && viewSource.Contains("muse.ai"))
+                uris.Add(viewSource);
+            foreach (string u in new string[]
+            {
+                "https://muse.ai/app",
+                "https://muse.ai/",
+                "https://www.muse.ai/app",
+                "https://www.muse.ai/"
+            })
+            {
+                if (!uris.Contains(u)) uris.Add(u);
+            }
+            return uris;
+        }
+
+        // 合并多 URI 读到的 Cookie：只留 muse.ai 域，去重（同名同域同路径留一份）
+        internal static string BuildCookieHeader(List<CookieEntry> entries)
+        {
+            var seen = new HashSet<string>();
+            var parts = new List<string>();
+            foreach (CookieEntry e in entries)
+            {
+                if (e == null || string.IsNullOrEmpty(e.Name)) continue;
+                string dom = (e.Domain ?? "").TrimStart('.').ToLowerInvariant();
+                if (dom != "muse.ai" && !dom.EndsWith(".muse.ai")) continue;
+                string key = e.Name + "|" + dom + "|" + (e.Path ?? "");
+                if (!seen.Add(key)) continue;
+                parts.Add(e.Name + "=" + (e.Value ?? ""));
+            }
+            return string.Join("; ", parts.ToArray());
+        }
+
+        void ReadQuotaCookies(string account, CoreWebView2 core, string viewSource,
+            Action<string> done)
+        {
+            List<string> uris = QuotaCookieUris(viewSource);
+            var entries = new List<CookieEntry>();
+            var diag = new List<string>();
+            ReadQuotaCookiesStep(account, core, uris, 0, entries, diag, done);
+        }
+
+        void ReadQuotaCookiesStep(string account, CoreWebView2 core, List<string> uris,
+            int idx, List<CookieEntry> entries, List<string> diag, Action<string> done)
+        {
+            if (idx >= uris.Count)
+            {
+                string header = BuildCookieHeader(entries);
+                if (header.Length == 0)
+                {
+                    var names = new List<string>();
+                    foreach (CookieEntry e in entries)
+                        names.Add(e.Name + "@" + e.Domain + e.Path);
+                    QuotaLog(account, "Cookie 读取为空："
+                        + string.Join("；", diag.ToArray())
+                        + "；共读到 " + entries.Count + " 个"
+                        + (names.Count > 0
+                            ? "（" + string.Join(", ", names.ToArray()) + "）" : ""));
+                }
+                done(header);
+                return;
+            }
+            string uri = uris[idx];
             try
             {
-                core.CookieManager.GetCookiesAsync("https://muse.ai")
-                    .ContinueWith(delegate (Task<List<CoreWebView2Cookie>> done)
+                core.CookieManager.GetCookiesAsync(uri)
+                    .ContinueWith(delegate (Task<List<CoreWebView2Cookie>> t)
                     {
-                        string cookie = "";
                         try
                         {
-                            var parts = new List<string>();
-                            foreach (CoreWebView2Cookie c in done.Result)
-                                parts.Add(c.Name + "=" + c.Value);
-                            cookie = string.Join("; ", parts.ToArray());
-                        }
-                        catch { }
-                        if (cookie.Length == 0)
-                        {
-                            Ui(delegate
+                            List<CoreWebView2Cookie> list = t.Result;
+                            diag.Add(uri + "→" + list.Count + "个");
+                            foreach (CoreWebView2Cookie c in list)
                             {
-                                _quotaBusy.Remove(account);
-                                SetQuotaError(account, "没读到登录 Cookie（可能还没登录）");
-                            });
-                            return;
+                                entries.Add(new CookieEntry
+                                {
+                                    Name = c.Name,
+                                    Value = c.Value,
+                                    Domain = c.Domain,
+                                    Path = c.Path
+                                });
+                            }
                         }
-                        Task.Run(delegate ()
+                        catch (Exception ex)
                         {
-                            QuotaInfo info = FetchQuota(account, cookie);
-                            Ui(delegate
-                            {
-                                _quotaBusy.Remove(account);
-                                _quotas[account] = info;
-                                UpdateQuotaCard(account);
-                                MaybeQuotaHint();
-                            });
-                        });
+                            diag.Add(uri + "→异常" + ex.GetType().Name);
+                        }
+                        ReadQuotaCookiesStep(account, core, uris, idx + 1,
+                            entries, diag, done);
                     });
             }
-            catch
+            catch (Exception ex)
             {
-                _quotaBusy.Remove(account);
-                SetQuotaError(account, "读 Cookie 失败");
+                diag.Add(uri + "→异常" + ex.GetType().Name);
+                ReadQuotaCookiesStep(account, core, uris, idx + 1, entries, diag, done);
             }
         }
 
