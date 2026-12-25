@@ -2371,18 +2371,180 @@ namespace Muse
                     });
                     return;
                 }
-                Task.Run(delegate ()
+                // 页面内取数优先（v41）：外部请求 action_id 自愈抓不到（首页 JS 里没有
+                // fetchSubscriptionAction 分包），改在页面上下文找已加载分包里的
+                // 当前 action_id + 同源 fetch。失败再走外部请求兜底。
+                FetchQuotaInPage(account, core, delegate (QuotaInfo pageInfo)
                 {
-                    QuotaInfo info = FetchQuota(account, cookie);
-                    Ui(delegate
+                    if (pageInfo != null && pageInfo.Error == null)
                     {
-                        _quotaBusy.Remove(account);
-                        _quotas[account] = info;
-                        UpdateQuotaCard(account);
-                        MaybeQuotaHint();
+                        Ui(delegate
+                        {
+                            _quotaBusy.Remove(account);
+                            _quotas[account] = pageInfo;
+                            UpdateQuotaCard(account);
+                            MaybeQuotaHint();
+                        });
+                        return;
+                    }
+                    Task.Run(delegate ()
+                    {
+                        QuotaInfo info = FetchQuota(account, cookie);
+                        Ui(delegate
+                        {
+                            _quotaBusy.Remove(account);
+                            _quotas[account] = info;
+                            UpdateQuotaCard(account);
+                            MaybeQuotaHint();
+                        });
                     });
                 });
             });
+        }
+
+        // 页面内额度取数：注入 JS 找 action_id 并同源 POST，结果存 window.__museQuota，
+        // C# 轮询读取。done 回调在 UI 线程，失败传带 Error 的 QuotaInfo（调用方走兜底）。
+        void FetchQuotaInPage(string account, CoreWebView2 core, Action<QuotaInfo> done)
+        {
+            string script =
+                "(function(){try{window.__museQuota=null;var urls=[];"
+                + "try{performance.getEntriesByType('resource').forEach(function(e){"
+                + "if(e.name.indexOf('/_next/static/')>=0&&e.name.slice(-3)==='.js'"
+                + "&&urls.indexOf(e.name)<0)urls.push(e.name);});}catch(e){}"
+                + "document.querySelectorAll('script[src]').forEach(function(s){"
+                + "if(s.src.indexOf('/_next/static/')>=0&&urls.indexOf(s.src)<0)urls.push(s.src);});"
+                + "function extract(js){var pos=js.indexOf('fetchSubscriptionAction');"
+                + "if(pos<0)return null;var start=Math.max(0,pos-220);"
+                + "var slice=js.substring(start,pos);"
+                + "var ri=slice.lastIndexOf('createServerReference');"
+                + "if(ri>0)slice=slice.substring(ri);"
+                + "var parts=slice.split('\"');"
+                + "for(var i=parts.length-1;i>=0;i--){var p=parts[i];"
+                + "if(p.length>=32&&p.length<=64&&/^[0-9a-fA-F]+$/.test(p))return p;}"
+                + "return null;}"
+                + "function post(id){fetch('/',{method:'POST',credentials:'include',"
+                + "headers:{'Accept':'text/x-component',"
+                + "'Content-Type':'text/plain;charset=UTF-8','next-action':id},"
+                + "body:'[{\\\"includeAgreement\\\":true}]'})"
+                + ".then(function(r){return r.text().then(function(t){"
+                + "window.__museQuota={status:r.status,id:id.substring(0,8),"
+                + "urls:urls.length,text:t.substring(0,200000)};});})"
+                + ".catch(function(e){window.__museQuota={error:String(e),urls:urls.length};});}"
+                + "var i=0;function next(){if(i>=urls.length){"
+                + "window.__museQuota={error:'no-action-id',urls:urls.length};return;}"
+                + "var u=urls[i++];fetch(u,{credentials:'include'})"
+                + ".then(function(r){return r.text();})"
+                + ".then(function(js){var id=extract(js);if(id)post(id);else next();})"
+                + ".catch(function(){next();});}"
+                + "next();return 'started:'+urls.length;"
+                + "}catch(e){window.__museQuota={error:String(e)};return 'err';}})()";
+            Ui(delegate
+            {
+                try
+                {
+                    core.ExecuteScriptAsync(script).ContinueWith(
+                        delegate (Task<string> t)
+                        {
+                            Ui(delegate
+                            {
+                                string r = null;
+                                try { r = t.Result; } catch { }
+                                QuotaLog(account, "页面内取数注入结果 " + (r ?? "null"));
+                                PollPageQuota(account, core, 0, done);
+                            });
+                        });
+                }
+                catch (Exception ex)
+                {
+                    QuotaLog(account, "页面内取数注入异常 " + ex.GetType().Name);
+                    done(new QuotaInfo { Account = account, Error = "页面内取数注入失败" });
+                }
+            });
+        }
+
+        void PollPageQuota(string account, CoreWebView2 core, int tries,
+            Action<QuotaInfo> done)
+        {
+            if (tries > 35)
+            {
+                QuotaLog(account, "页面内取数超时（25秒）");
+                done(new QuotaInfo { Account = account, Error = "页面内取数超时" });
+                return;
+            }
+            Ui(delegate
+            {
+                try
+                {
+                    core.ExecuteScriptAsync(
+                        "window.__museQuota?JSON.stringify(window.__museQuota):''")
+                        .ContinueWith(delegate (Task<string> t)
+                        {
+                            Ui(delegate
+                            {
+                                string raw = null;
+                                try { raw = t.Result; } catch { }
+                                string json = null;
+                                try
+                                {
+                                    JToken tok = JToken.Parse(raw ?? "null");
+                                    json = tok.Type == JTokenType.String ? (string)tok : null;
+                                }
+                                catch { }
+                                if (string.IsNullOrEmpty(json))
+                                {
+                                    App.OneShot(700, delegate
+                                    {
+                                        PollPageQuota(account, core, tries + 1, done);
+                                    });
+                                    return;
+                                }
+                                QuotaInfo info = ParsePageQuotaResult(account, json);
+                                done(info);
+                            });
+                        });
+                }
+                catch (Exception ex)
+                {
+                    QuotaLog(account, "页面内取数轮询异常 " + ex.GetType().Name);
+                    done(new QuotaInfo { Account = account, Error = "页面内取数轮询失败" });
+                }
+            });
+        }
+
+        internal QuotaInfo ParsePageQuotaResult(string account, string json)
+        {
+            try
+            {
+                JObject o = JObject.Parse(json);
+                string error = o["error"] == null ? null : (string)o["error"];
+                int urls = o["urls"] == null ? -1 : (int)o["urls"];
+                if (!string.IsNullOrEmpty(error))
+                {
+                    QuotaLog(account, "页面内取数失败 " + error + "（候选JS " + urls + " 个）");
+                    return new QuotaInfo { Account = account, Error = "页面内取数失败" };
+                }
+                int status = o["status"] == null ? 0 : (int)o["status"];
+                string idPrefix = o["id"] == null ? "" : (string)o["id"];
+                string text = o["text"] == null ? "" : (string)o["text"];
+                QuotaLog(account, "页面内取数 HTTP " + status + " action_id=" + idPrefix
+                    + "… 候选JS " + urls + " 个 响应长度 " + text.Length);
+                if (status < 200 || status >= 300)
+                    return new QuotaInfo { Account = account, Error = "页面内接口 HTTP " + status };
+                QuotaInfo info = ParseQuotaResponse(text, account);
+                if (info == null)
+                {
+                    string snippet = text.Replace("\r", " ").Replace("\n", " ");
+                    if (snippet.Length > 200) snippet = snippet.Substring(0, 200);
+                    QuotaLog(account, "页面内响应解析不到额度：" + snippet);
+                    return new QuotaInfo { Account = account, Error = "页面内响应解析不到额度" };
+                }
+                return info;
+            }
+            catch (Exception ex)
+            {
+                QuotaLog(account, "页面内结果解析异常 " + ex.GetType().Name);
+                return new QuotaInfo { Account = account, Error = "页面内结果解析失败" };
+            }
         }
 
         // Cookie 读取（v35 修）：会话 Cookie 可能挂在 /app 路径或 www 子域下，

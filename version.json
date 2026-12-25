@@ -1,4 +1,4 @@
 {
-  "version": "1.0.40",
-  "notes": "额度 action_id 自愈加强：v39 接口从 403 变 409 Server Action unavailable（请求头过了，action_id 失效且自愈没抓到）。候选 JS 从 12 放宽到 40、先在首页 HTML 里找、自愈全过程记额度.log（首页状态/候选数/找到的 id 前缀）。"
+  "version": "1.0.41",
+  "notes": "额度改页面内取数：外部请求 action_id 自愈抓不到（首页 JS 无 fetchSubscriptionAction 分包，接口 409）。改在账号页面注入 JS，从已加载分包找当前 action_id 并同源 fetch 取额度，外部请求作兜底；全分支记额度.log。"
 }
