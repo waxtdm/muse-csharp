@@ -2465,31 +2465,43 @@ namespace Muse
                     core.CookieManager.GetCookiesAsync(uri)
                         .ContinueWith(delegate (Task<List<CoreWebView2Cookie>> t)
                         {
-                            try
+                            // Cookie 对象是 COM 对象，只能在 UI 线程碰（v37 在线程池读
+                            // Name/Value，每个都抛异常被静默吞掉：读到 14 个合并前 0 个）。
+                            // 整段处理切回 UI 线程。
+                            Ui(delegate
                             {
-                                List<CoreWebView2Cookie> list = t.Result;
-                                diag.Add(uri + "→" + list.Count + "个");
-                                foreach (CoreWebView2Cookie c in list)
+                                try
                                 {
-                                    // 只读 Name/Value：Domain/Path 在真机抛
-                                    // NotImplementedException（v35/v36 全灭根因）
-                                    try
+                                    List<CoreWebView2Cookie> list = t.Result;
+                                    diag.Add(uri + "→" + list.Count + "个");
+                                    int bad = 0;
+                                    string badType = "";
+                                    foreach (CoreWebView2Cookie c in list)
                                     {
-                                        entries.Add(new CookieEntry
+                                        try
                                         {
-                                            Name = c.Name,
-                                            Value = c.Value
-                                        });
+                                            entries.Add(new CookieEntry
+                                            {
+                                                Name = c.Name,
+                                                Value = c.Value
+                                            });
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            bad++;
+                                            badType = ex.GetType().Name;
+                                        }
                                     }
-                                    catch { }
+                                    if (bad > 0)
+                                        diag.Add(uri + "读名值失败" + bad + "个(" + badType + ")");
                                 }
-                            }
-                            catch (Exception ex)
-                            {
-                                diag.Add(uri + "→异常" + ex.GetType().Name);
-                            }
-                            ReadQuotaCookiesStep(account, core, uris, idx + 1,
-                                entries, diag, done);
+                                catch (Exception ex)
+                                {
+                                    diag.Add(uri + "→异常" + ex.GetType().Name);
+                                }
+                                ReadQuotaCookiesStep(account, core, uris, idx + 1,
+                                    entries, diag, done);
+                            });
                         });
                 }
                 catch (Exception ex)
