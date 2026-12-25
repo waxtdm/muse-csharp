@@ -584,7 +584,7 @@ namespace Muse
                     }
                 };
                 card.Name = new Label();
-                card.Name.Text = n;
+                card.Name.Text = DisplayName(n);
                 card.Name.AutoSize = true;
                 card.Name.Location = new Point(12, 10);
                 card.Name.Font = new Font(Font, FontStyle.Regular);
@@ -612,6 +612,28 @@ namespace Muse
                 card.BarBg.Click += click;
                 card.BarFill.Click += click;
                 card.Sub.Click += click;
+                // 右键菜单：改名 / 上移 / 下移（v36）
+                var menu = new ContextMenuStrip();
+                var miRename = new ToolStripMenuItem("改名");
+                miRename.Click += delegate { RenameAccount(n); };
+                var miUp = new ToolStripMenuItem("上移");
+                miUp.Click += delegate { MoveAccount(n, -1); };
+                var miDown = new ToolStripMenuItem("下移");
+                miDown.Click += delegate { MoveAccount(n, 1); };
+                menu.Items.Add(miRename);
+                menu.Items.Add(miUp);
+                menu.Items.Add(miDown);
+                menu.Opening += delegate
+                {
+                    int idx = _accounts.IndexOf(n);
+                    miUp.Enabled = idx > 0;
+                    miDown.Enabled = idx >= 0 && idx < _accounts.Count - 1;
+                };
+                card.Root.ContextMenuStrip = menu;
+                card.Name.ContextMenuStrip = menu;
+                card.Pct.ContextMenuStrip = menu;
+                card.BarBg.ContextMenuStrip = menu;
+                card.Sub.ContextMenuStrip = menu;
                 card.Root.Controls.Add(card.Name);
                 card.Root.Controls.Add(card.Pct);
                 card.Root.Controls.Add(card.BarBg);
@@ -619,6 +641,90 @@ namespace Muse
                 _sideCards.Controls.Add(card.Root);
                 _accCards[n] = card;
                 UpdateQuotaCard(n);
+            }
+        }
+
+        // 显示名（v36 改名）：只改显示，数据目录（登录态）不动，映射存 settings
+        internal string DisplayName(string account)
+        {
+            JObject names = _settings["account_names"] as JObject;
+            if (names != null)
+            {
+                JToken t = names[account];
+                if (t != null && t.Type == JTokenType.String)
+                {
+                    string s = ((string)t).Trim();
+                    if (s.Length > 0) return s;
+                }
+            }
+            return account;
+        }
+
+        internal bool RenameAccountCore(string account, string newName)
+        {
+            if (account == null || newName == null) return false;
+            newName = newName.Trim();
+            if (newName.Length == 0 || newName.Length > 20) return false;
+            foreach (string other in _accounts)
+            {
+                if (other != account && DisplayName(other) == newName) return false;
+            }
+            JObject names = _settings["account_names"] as JObject;
+            if (names == null)
+            {
+                names = new JObject();
+                _settings["account_names"] = names;
+            }
+            if (newName == account) names.Remove(account);
+            else names[account] = newName;
+            App.SaveSettings(_settings);
+            AccCard card;
+            if (_accCards.TryGetValue(account, out card))
+                card.Name.Text = DisplayName(account);
+            if (_currentAccount == account) Text = "Muse - " + DisplayName(account);
+            UpdateQuotaCard(account);
+            return true;
+        }
+
+        void RenameAccount(string account)
+        {
+            string name = Prompt("账号改名",
+                "给账号「" + DisplayName(account) + "」起个新名字（只改显示，登录态不动）：",
+                DisplayName(account));
+            if (name == null) return;
+            if (!RenameAccountCore(account, name))
+                ShowStatus("改名没成：名字为空、太长（>20字）或和别的账号重名", 8000);
+        }
+
+        internal bool MoveAccountCore(string account, int delta)
+        {
+            int idx = _accounts.IndexOf(account);
+            int target = idx + delta;
+            if (idx < 0 || target < 0 || target >= _accounts.Count) return false;
+            string tmp = _accounts[target];
+            _accounts[target] = _accounts[idx];
+            _accounts[idx] = tmp;
+            SaveAccounts();   // 顺序落盘 账号列表.json，重启保持
+            return true;
+        }
+
+        void MoveAccount(string account, int delta)
+        {
+            if (!MoveAccountCore(account, delta)) return;
+            BuildSideBar();
+            RefreshCardHighlight();
+        }
+
+        void RefreshCardHighlight()
+        {
+            foreach (KeyValuePair<string, AccCard> kv in _accCards)
+            {
+                bool cur = kv.Key == _currentAccount;
+                kv.Value.Name.Font = new Font(kv.Value.Name.Font,
+                    cur ? FontStyle.Bold : FontStyle.Regular);
+                kv.Value.Root.BackColor = cur
+                    ? Color.FromArgb(232, 242, 252) : Color.White;
+                kv.Value.Root.Invalidate();
             }
         }
 
@@ -715,6 +821,11 @@ namespace Muse
 
         static string Prompt(string title, string label)
         {
+            return Prompt(title, label, "");
+        }
+
+        static string Prompt(string title, string label, string initial)
+        {
             using (Form f = new Form())
             {
                 f.Text = title;
@@ -729,6 +840,8 @@ namespace Muse
                 l.Left = 12; l.Top = 12; l.Width = 320;
                 TextBox t = new TextBox();
                 t.Left = 12; t.Top = 38; t.Width = 320;
+                t.Text = initial ?? "";
+                t.SelectAll();
                 Button ok = new Button();
                 ok.Text = "确定";
                 ok.DialogResult = DialogResult.OK;
@@ -1015,7 +1128,7 @@ namespace Muse
                     ? Color.FromArgb(232, 242, 252) : Color.White;
                 kv.Value.Root.Invalidate();
             }
-            Text = "Muse - " + name;
+            Text = "Muse - " + DisplayName(name);
             RefreshQuota(name, false);   // 切号刷当前号额度（新鲜/刚试过会自动跳过）
         }
 
@@ -1082,7 +1195,7 @@ namespace Muse
                     if (isLogin && ls.WasIn && !ls.DropNoted)
                     {
                         ls.DropNoted = true;
-                        ShowStatus("账号「" + ls.Account + "」的登录掉了（可能在别处登了同一个号被顶，或登录过期），切过去重新登录即可", 20000);
+                        ShowStatus("账号「" + DisplayName(ls.Account) + "」的登录掉了（可能在别处登了同一个号被顶，或登录过期），切过去重新登录即可", 20000);
                     }
                 }
                 catch { }
@@ -2190,7 +2303,7 @@ namespace Muse
             card.Pct.Left = card.Root.Width - 12 - card.Pct.Width;
             if (_quotaTip != null)
             {
-                string tip = QuotaTipText(account, info);
+                string tip = QuotaTipText(DisplayName(account), info);
                 _quotaTip.SetToolTip(card.Root, tip);
                 _quotaTip.SetToolTip(card.Name, tip);
                 _quotaTip.SetToolTip(card.Pct, tip);
@@ -2428,8 +2541,8 @@ namespace Muse
             if (_quotaHintAt.TryGetValue(_currentAccount, out lastHint)
                 && (DateTime.Now - lastHint).TotalHours < 1) return;
             _quotaHintAt[_currentAccount] = DateTime.Now;
-            ShowStatus("账号「" + _currentAccount + "」额度只剩 " + cur.Remaining.Value
-                + "%，账号「" + bestName + "」还剩 " + (bestRem > 100 ? "无限" : bestRem + "%")
+            ShowStatus("账号「" + DisplayName(_currentAccount) + "」额度只剩 " + cur.Remaining.Value
+                + "%，账号「" + DisplayName(bestName) + "」还剩 " + (bestRem > 100 ? "无限" : bestRem + "%")
                 + "，可切过去用", 20000);
         }
 
