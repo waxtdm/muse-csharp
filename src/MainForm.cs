@@ -2626,6 +2626,15 @@ namespace Muse
             req.Headers.TryAddWithoutValidation("Referer", QuotaBaseUrl + "/");
             req.Headers.TryAddWithoutValidation("User-Agent",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36");
+            // 浏览器头补齐（v39）：缺 sec-ch-ua/sec-fetch 时接口回 403（真机实锤）
+            req.Headers.TryAddWithoutValidation("sec-ch-ua",
+                "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"");
+            req.Headers.TryAddWithoutValidation("sec-ch-ua-mobile", "?0");
+            req.Headers.TryAddWithoutValidation("sec-ch-ua-platform", "\"Windows\"");
+            req.Headers.TryAddWithoutValidation("sec-fetch-site", "same-origin");
+            req.Headers.TryAddWithoutValidation("sec-fetch-mode", "cors");
+            req.Headers.TryAddWithoutValidation("sec-fetch-dest", "empty");
+            req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
         }
 
         QuotaInfo PostQuotaAction(string account, string cookie, string actionId)
@@ -2640,12 +2649,15 @@ namespace Muse
                     Encoding.UTF8, "text/plain");
                 using (HttpResponseMessage resp = c.SendAsync(req).GetAwaiter().GetResult())
                 {
+                    string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                     if (!resp.IsSuccessStatusCode)
                     {
-                        QuotaLog(account, "额度接口 HTTP " + (int)resp.StatusCode);
+                        string snippet = body == null ? "" : body.Replace("\r", " ").Replace("\n", " ");
+                        if (snippet.Length > 200) snippet = snippet.Substring(0, 200);
+                        QuotaLog(account, "额度接口 HTTP " + (int)resp.StatusCode
+                            + " 响应：" + snippet);
                         return null;
                     }
-                    string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                     return ParseQuotaResponse(body, account);
                 }
             }

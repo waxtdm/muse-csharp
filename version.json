@@ -1,4 +1,4 @@
 {
-  "version": "1.0.38",
-  "notes": "修额度 Cookie 跨线程读取：真机日志实锤每 URI 读到 11-15 个 Cookie 但合并前 0 个——Cookie 对象只能在 UI 线程碰，在线程池读 Name/Value 全抛异常被静默吞掉。整段处理切回 UI 线程，读名值失败个数与异常类型记进额度.log。"
+  "version": "1.0.39",
+  "notes": "额度请求补齐浏览器头（sec-ch-ua/sec-fetch/Accept-Language）：v38 真机 Cookie 已读到（合并前 46-58 个）但接口回 HTTP 403。错误日志带响应片段便于定位。"
 }
