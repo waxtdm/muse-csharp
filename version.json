@@ -1,4 +1,4 @@
 {
-  "version": "1.0.39",
-  "notes": "额度请求补齐浏览器头（sec-ch-ua/sec-fetch/Accept-Language）：v38 真机 Cookie 已读到（合并前 46-58 个）但接口回 HTTP 403。错误日志带响应片段便于定位。"
+  "version": "1.0.40",
+  "notes": "额度 action_id 自愈加强：v39 接口从 403 变 409 Server Action unavailable（请求头过了，action_id 失效且自愈没抓到）。候选 JS 从 12 放宽到 40、先在首页 HTML 里找、自愈全过程记额度.log（首页状态/候选数/找到的 id 前缀）。"
 }

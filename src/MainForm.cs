@@ -2575,10 +2575,11 @@ namespace Muse
             try
             {
                 string id = CurrentQuotaActionId();
+                QuotaLog(account, "额度请求 action_id=" + id.Substring(0, Math.Min(8, id.Length)) + "…");
                 QuotaInfo info = PostQuotaAction(account, cookie, id);
                 if (info != null) return info;
                 // action_id 可能随站点发版失效：抓首页 JS 找新 id 再试一次
-                string fresh = DiscoverQuotaActionId(cookie);
+                string fresh = DiscoverQuotaActionId(account, cookie);
                 if (!string.IsNullOrEmpty(fresh) && fresh != id)
                 {
                     _quotaActionId = fresh;
@@ -2587,6 +2588,10 @@ namespace Muse
                     QuotaLog(account, "action_id 已自愈更新");
                     info = PostQuotaAction(account, cookie, fresh);
                     if (info != null) return info;
+                }
+                else if (!string.IsNullOrEmpty(fresh))
+                {
+                    QuotaLog(account, "自愈抓到的 action_id 与当前相同，接口仍拒绝");
                 }
                 return new QuotaInfo
                 {
@@ -2663,7 +2668,7 @@ namespace Muse
             }
         }
 
-        string DiscoverQuotaActionId(string cookie)
+        string DiscoverQuotaActionId(string account, string cookie)
         {
             try
             {
@@ -2673,13 +2678,25 @@ namespace Muse
                     using (var req = new HttpRequestMessage(HttpMethod.Get, QuotaBaseUrl + "/"))
                     {
                         AddQuotaHeaders(req, cookie);
+                        req.Headers.TryAddWithoutValidation("Accept", "text/html");
                         using (HttpResponseMessage resp = c.SendAsync(req).GetAwaiter().GetResult())
                         {
-                            if (!resp.IsSuccessStatusCode) return null;
                             html = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                            QuotaLog(account, "自愈抓首页 HTTP " + (int)resp.StatusCode
+                                + " 长度 " + (html == null ? 0 : html.Length));
+                            if (string.IsNullOrEmpty(html)) return null;
                         }
                     }
-                    foreach (string path in ExtractScriptPaths(html))
+                    string inHtml = ExtractQuotaActionId(html);
+                    if (!string.IsNullOrEmpty(inHtml))
+                    {
+                        QuotaLog(account, "自愈在首页 HTML 找到 action_id="
+                            + inHtml.Substring(0, Math.Min(8, inHtml.Length)) + "…");
+                        return inHtml;
+                    }
+                    List<string> paths = ExtractScriptPaths(html);
+                    QuotaLog(account, "自愈候选 JS " + paths.Count + " 个");
+                    foreach (string path in paths)
                     {
                         try
                         {
@@ -2691,15 +2708,24 @@ namespace Muse
                                     if (!resp.IsSuccessStatusCode) continue;
                                     string js = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                                     string id = ExtractQuotaActionId(js);
-                                    if (!string.IsNullOrEmpty(id)) return id;
+                                    if (!string.IsNullOrEmpty(id))
+                                    {
+                                        QuotaLog(account, "自愈在 " + path + " 找到 action_id="
+                                            + id.Substring(0, Math.Min(8, id.Length)) + "…");
+                                        return id;
+                                    }
                                 }
                             }
                         }
                         catch { }
                     }
+                    QuotaLog(account, "自愈没找到 fetchSubscriptionAction 的 action_id");
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                QuotaLog(account, "自愈异常 " + ex.GetType().Name + " " + ex.Message);
+            }
             return null;
         }
 
@@ -2708,7 +2734,7 @@ namespace Muse
             var paths = new List<string>();
             if (string.IsNullOrEmpty(html)) return paths;
             int pos = 0;
-            while (pos < html.Length && paths.Count < 12)
+            while (pos < html.Length && paths.Count < 40)
             {
                 int idx = html.IndexOf("/_next/static/", pos, StringComparison.Ordinal);
                 if (idx < 0) break;
