@@ -178,6 +178,8 @@ namespace Muse
             _statusLabel.Spring = true;
             _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
             _lineLabel = new ToolStripStatusLabel("—");
+            _lineLabel.ToolTipText = "双击切到锁定地区内最快线路";
+            _lineLabel.DoubleClick += delegate { OptimizeLineManual(); };
             _egressLabel = new ToolStripStatusLabel("出口 —");
             _egressLabel.ToolTipText = "点击重新检测出口";
             _egressLabel.Click += delegate { EgressCheck(true); };
@@ -1322,36 +1324,70 @@ namespace Muse
         // 每 30 分钟一次：探锁定地区内最快节点并切过去（_optTimer 驱动）
         // 框死：只在锁定地区内找；没锁地区不做；区内无可用节点保持当前，绝不跨区；
         // 只有区内最快节点比当前更快才切，当前已是最快就不动。
+        // 底栏节点处双击走手动版（OptimizeLineManual）：同一引擎，但每种结果都给反馈，
+        // 且不受 auto_failover 开关限制（手动指令优先），锁区铁律不变。
         bool _optBusy = false;
-        void OptimizeLine()
+        void OptimizeLine() { OptimizeLineCore(false); }
+        internal void OptimizeLineManual() { OptimizeLineCore(true); }
+        void OptimizeLineCore(bool manual)
         {
-            if (_optBusy) return;
-            if (!App.GetBool(_settings, "auto_failover", true)) return;
-            if (!App.CoreInUse) return;
+            if (_optBusy)
+            {
+                if (manual) ShowStatus("正在测速切换，稍等一下", 5000);
+                return;
+            }
+            if (!manual && !App.GetBool(_settings, "auto_failover", true)) return;
+            if (!App.CoreInUse)
+            {
+                if (manual) ShowStatus("内置代理未启用，无法切换线路", 8000);
+                return;
+            }
             string region = App.GetStr(_settings, "locked_region", "");
-            if (region.Length == 0) return;
+            if (region.Length == 0)
+            {
+                if (manual) ShowStatus("未锁定地区，先到「代理设置 → 选择线路」锁定地区", 10000);
+                return;
+            }
             _optBusy = true;
+            if (manual) ShowStatus("正在测速，找「" + region + "」区内最快线路…", 20000);
             Task.Run(delegate ()
             {
                 try
                 {
                     Tuple<string, JObject> g = GetMainGroup();
-                    if (g.Item1 == null) return;
-                    JToken nowTok = g.Item2["now"];
+                    JToken nowTok = g.Item1 == null ? null : g.Item2["now"];
                     string current = nowTok == null ? "" : (string)nowTok;
-                    if (current.Length == 0) return;
+                    if (g.Item1 == null || current.Length == 0)
+                    {
+                        if (manual) ShowStatus("没取到线路信息，稍后再双击试试", 8000);
+                        return;
+                    }
                     Tuple<string, int> best = BestNodeInRegion(g.Item1, g.Item2["all"] as JArray, current, region, true);
-                    if (best == null) return;   // 区内无可用节点，保持当前不跨区
+                    if (best == null)
+                    {
+                        // 区内无可用节点，保持当前不跨区
+                        if (manual) ShowStatus("「" + region + "」区内暂无可用线路，保持当前「" + current + "」，不跨区", 10000);
+                        return;
+                    }
                     int? curDelay = Regions.NodeDelay(current);
-                    if (curDelay != null && best.Item2 >= curDelay.Value) return;   // 当前已是区内最快，不动
+                    if (curDelay != null && best.Item2 >= curDelay.Value)
+                    {
+                        // 当前已是区内最快，不动
+                        if (manual) ShowStatus("当前已是「" + region + "」区内最快线路「" + current + "」(" + curDelay.Value + "ms)", 10000);
+                        return;
+                    }
                     ProxyCore.CoreApi("/proxies/" + Uri.EscapeDataString(g.Item1), "PUT",
                         App.NewKVObj("name", best.Item1));
                     _lineState.Name = best.Item1;
                     _lineState.DelayT = DateTime.Now;
                     SetLine(best.Item1 + " " + best.Item2 + "ms");
-                    ShowStatus("30 分钟巡检：已切到「" + region + "」区内最快线路「" + best.Item1 + "」(" + best.Item2 + "ms)", 15000);
+                    ShowStatus((manual ? "" : "30 分钟巡检：") + "已切到「" + region + "」区内最快线路「" + best.Item1 + "」(" + best.Item2 + "ms)", 15000);
+                    if (manual) EgressCheck(false);   // 出口显示跟着新节点刷新，免得底栏还是旧 IP/纯净度
                 }
-                catch { }
+                catch
+                {
+                    if (manual) ShowStatus("切换失败，稍后再双击试试", 8000);
+                }
                 finally { _optBusy = false; }
             });
         }
