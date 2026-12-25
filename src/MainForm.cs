@@ -30,7 +30,7 @@ namespace Muse
         readonly List<string> _accounts = new List<string>();
         readonly Dictionary<string, WebView2> _views = new Dictionary<string, WebView2>();
         readonly Dictionary<string, CoreWebView2Environment> _envs = new Dictionary<string, CoreWebView2Environment>();
-        readonly Dictionary<string, Button> _accButtons = new Dictionary<string, Button>();
+        readonly Dictionary<string, AccCard> _accCards = new Dictionary<string, AccCard>();
         readonly HashSet<string> _recentDownloads = new HashSet<string>();
         readonly Dictionary<WebView2, LoadState> _loadStates = new Dictionary<WebView2, LoadState>();
 
@@ -44,6 +44,8 @@ namespace Muse
         ContextMenuStrip _accMenu;
         Label _nodeLabel;
         Panel _host;
+        Panel _sidePanel;          // 左侧账号栏（v34）
+        FlowLayoutPanel _sideCards;
         StatusStrip _status;
         ToolStripStatusLabel _statusLabel, _lineLabel, _egressLabel, _speedLabel, _clockLabel, _dlLabel;
         int _statusSeq;   // 状态栏消息序号：新消息到时，旧消息的定时清理不再生效
@@ -73,6 +75,17 @@ namespace Muse
             public bool WasIn;
             public bool DropNoted;
             public string Account = "";
+        }
+
+        // 左侧账号栏卡片（v34）：名称 + 剩余额度 + 额度条 + 套餐/重置，点卡片切换
+        class AccCard
+        {
+            public Panel Root;
+            public Label Name;
+            public Label Pct;
+            public Panel BarBg;
+            public Panel BarFill;
+            public Label Sub;
         }
 
         // 失效切换状态（对应 py 的 fail_state）
@@ -179,10 +192,40 @@ namespace Muse
 
             _host = new Panel();
             _host.Dock = DockStyle.Fill;
-            // 窗体级 Dock 顺序：Fill 必须先加，Top/Bottom 后加，否则 Fill 会占满整个窗口、
+            // 左侧账号栏（v34）：账号卡片竖排 + 底部添加/删除，宽 196
+            _sidePanel = new Panel();
+            _sidePanel.Dock = DockStyle.Left;
+            _sidePanel.Width = 196;
+            _sidePanel.BackColor = Color.FromArgb(247, 247, 247);
+            _sideCards = new FlowLayoutPanel();
+            _sideCards.Dock = DockStyle.Fill;
+            _sideCards.FlowDirection = FlowDirection.TopDown;
+            _sideCards.WrapContents = false;
+            _sideCards.AutoScroll = true;
+            _sideCards.Padding = new Padding(10, 10, 0, 10);
+            _sideCards.BackColor = Color.FromArgb(247, 247, 247);
+            Panel sideBottom = new Panel();
+            sideBottom.Dock = DockStyle.Bottom;
+            sideBottom.Height = 46;
+            sideBottom.BackColor = Color.FromArgb(247, 247, 247);
+            Button addBtn = new Button();
+            addBtn.Text = "＋ 添加账号";
+            addBtn.SetBounds(10, 6, 84, 34);
+            addBtn.Click += delegate { AddAccount(); };
+            Button delBtn = new Button();
+            delBtn.Text = "删除当前";
+            delBtn.SetBounds(102, 6, 84, 34);
+            delBtn.Click += delegate { DeleteCurrent(); };
+            sideBottom.Controls.Add(addBtn);
+            sideBottom.Controls.Add(delBtn);
+            // 侧栏内 Dock 顺序：Fill 先加，Bottom 后加
+            _sidePanel.Controls.Add(_sideCards);
+            _sidePanel.Controls.Add(sideBottom);
+            // 窗体级 Dock 顺序：Fill 必须先加，Left/Top/Bottom 后加，否则 Fill 会占满整个窗口、
             // 顶栏（38px）盖在网页上面，页面顶上一截（比如侧栏搜索框）就被盖住看不见，
             // v20 之前就是这么丢的，实测 _host 从 Y=0 开始、顶栏正好盖掉 38px。
             Controls.Add(_host);
+            Controls.Add(_sidePanel);
             Controls.Add(_topPanel);
 
             _status = new StatusStrip();
@@ -496,8 +539,7 @@ namespace Muse
         void BuildBar()
         {
             _bar.Controls.Clear();
-            _accButtons.Clear();
-            // 代理设置 / 检查更新 已收进左上角“工具”下拉；添加 / 删除账号已收进“帐号管理”下拉
+            // 顶栏只剩关闭/刷新/主页 + 左侧配置/帐号管理下拉；账号切换在左侧账号栏（v34）
             // “✕ 关闭”：关掉当前页回到上一个页面（比如 Meta 账户页 → 回 muse.ai），
             // 没上一个页面时回主页；代替关整个程序的右上角 X。
             AddBarButton("✕ 关闭", delegate
@@ -513,18 +555,71 @@ namespace Muse
             });
             AddBarButton("刷新", delegate { WebView2 v = CurrentView(); if (v != null) v.Reload(); });
             AddBarButton("主页", delegate { WebView2 v = CurrentView(); if (v != null) v.Source = new Uri("https://muse.ai"); });
+            BuildSideBar();
+            UpdateLineLabel();
+        }
+
+        // 左侧账号栏：每账号一张卡（名称 + 剩余额度 + 额度条 + 套餐/重置），点卡片切换
+        void BuildSideBar()
+        {
+            _sideCards.Controls.Clear();
+            _accCards.Clear();
             foreach (string name in _accounts)
             {
                 string n = name;
-                Button b = new Button();
-                b.Text = n;
-                b.AutoSize = true;
-                b.Click += delegate { SwitchTo(n); };
-                _bar.Controls.Add(b);
-                _accButtons[n] = b;
-                UpdateQuotaButton(n);
+                var card = new AccCard();
+                card.Root = new Panel();
+                card.Root.Size = new Size(176, 78);
+                card.Root.Margin = new Padding(0, 0, 0, 10);
+                card.Root.BackColor = Color.White;
+                card.Root.Cursor = Cursors.Hand;
+                card.Root.Paint += delegate (object s, PaintEventArgs e)
+                {
+                    bool cur = n == _currentAccount;
+                    using (var pen = new Pen(cur ? Color.FromArgb(0, 120, 215)
+                        : Color.FromArgb(205, 205, 205), cur ? 2f : 1f))
+                    {
+                        e.Graphics.DrawRectangle(pen, 0, 0,
+                            card.Root.Width - 1, card.Root.Height - 1);
+                    }
+                };
+                card.Name = new Label();
+                card.Name.Text = n;
+                card.Name.AutoSize = true;
+                card.Name.Location = new Point(12, 10);
+                card.Name.Font = new Font(Font, FontStyle.Regular);
+                card.Pct = new Label();
+                card.Pct.AutoSize = true;
+                card.Pct.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                card.Pct.Location = new Point(110, 10);
+                card.Pct.Font = new Font(Font, FontStyle.Bold);
+                card.BarBg = new Panel();
+                card.BarBg.SetBounds(12, 40, 152, 7);
+                card.BarBg.BackColor = Color.FromArgb(225, 225, 225);
+                card.BarFill = new Panel();
+                card.BarFill.SetBounds(0, 0, 0, 7);
+                card.BarFill.BackColor = Color.FromArgb(0, 120, 215);
+                card.BarBg.Controls.Add(card.BarFill);
+                card.Sub = new Label();
+                card.Sub.AutoSize = false;
+                card.Sub.SetBounds(12, 54, 152, 16);
+                card.Sub.ForeColor = Color.FromArgb(110, 110, 110);
+                card.Sub.Font = new Font(Font.FontFamily, 8.25f);
+                EventHandler click = delegate { SwitchTo(n); };
+                card.Root.Click += click;
+                card.Name.Click += click;
+                card.Pct.Click += click;
+                card.BarBg.Click += click;
+                card.BarFill.Click += click;
+                card.Sub.Click += click;
+                card.Root.Controls.Add(card.Name);
+                card.Root.Controls.Add(card.Pct);
+                card.Root.Controls.Add(card.BarBg);
+                card.Root.Controls.Add(card.Sub);
+                _sideCards.Controls.Add(card.Root);
+                _accCards[n] = card;
+                UpdateQuotaCard(n);
             }
-            UpdateLineLabel();
         }
 
         Button AddBarButton(string text, Action onClick)
@@ -909,12 +1004,16 @@ namespace Muse
         {
             if (!_views.ContainsKey(name)) CreateViewAsync(name);
             foreach (KeyValuePair<string, WebView2> kv in _views)
-                kv.Value.Visible = kv.Key == name;
+                if (kv.Value != null) kv.Value.Visible = kv.Key == name;
             _currentAccount = name;
-            foreach (KeyValuePair<string, Button> kv in _accButtons)
+            foreach (KeyValuePair<string, AccCard> kv in _accCards)
             {
-                kv.Value.Font = new Font(kv.Value.Font, kv.Key == name ? FontStyle.Bold : FontStyle.Regular);
-                kv.Value.BackColor = kv.Key == name ? Color.LightSteelBlue : SystemColors.Control;
+                bool cur = kv.Key == name;
+                kv.Value.Name.Font = new Font(kv.Value.Name.Font,
+                    cur ? FontStyle.Bold : FontStyle.Regular);
+                kv.Value.Root.BackColor = cur
+                    ? Color.FromArgb(232, 242, 252) : Color.White;
+                kv.Value.Root.Invalidate();
             }
             Text = "Muse - " + name;
             RefreshQuota(name, false);   // 切号刷当前号额度（新鲜/刚试过会自动跳过）
@@ -2041,14 +2140,62 @@ namespace Muse
             return "约 " + (int)Math.Round(d.TotalDays) + " 天后";
         }
 
-        void UpdateQuotaButton(string account)
+        void UpdateQuotaCard(string account)
         {
-            Button b;
-            if (!_accButtons.TryGetValue(account, out b)) return;
+            AccCard card;
+            if (!_accCards.TryGetValue(account, out card)) return;
             QuotaInfo info;
             _quotas.TryGetValue(account, out info);
-            b.Text = QuotaButtonText(account, info);
-            if (_quotaTip != null) _quotaTip.SetToolTip(b, QuotaTipText(account, info));
+            bool cur = account == _currentAccount;
+            if (info == null)
+            {
+                card.Pct.Text = "额度…";
+                card.Pct.ForeColor = Color.FromArgb(110, 110, 110);
+                card.BarFill.Width = 0;
+                card.Sub.Text = "正在取额度…";
+            }
+            else if (info.Unlimited)
+            {
+                card.Pct.Text = "无限";
+                card.Pct.ForeColor = Color.FromArgb(0, 120, 215);
+                card.BarFill.Width = card.BarBg.Width;
+                card.BarFill.BackColor = Color.FromArgb(0, 120, 215);
+                card.Sub.Text = (info.Plan ?? "") + " · 无限额度";
+            }
+            else if (info.Remaining.HasValue)
+            {
+                int rem = info.Remaining.Value;
+                card.Pct.Text = "剩 " + rem + "%";
+                card.Pct.ForeColor = rem <= 10 ? Color.FromArgb(192, 57, 43)
+                    : cur ? Color.FromArgb(0, 120, 215) : Color.FromArgb(32, 32, 32);
+                card.BarFill.Width = Math.Max(rem > 0 ? 4 : 0,
+                    card.BarBg.Width * rem / 100);
+                card.BarFill.BackColor = rem <= 10
+                    ? Color.FromArgb(192, 57, 43) : Color.FromArgb(0, 120, 215);
+                string sub = info.Plan ?? "";
+                if (info.ResetsAt.HasValue)
+                    sub += (sub.Length > 0 ? " · " : "")
+                        + ((info.ResetsAt.Value - DateTime.Now).TotalHours >= 24
+                            ? info.ResetsAt.Value.ToString("MM-dd HH:mm") + " 重置"
+                            : ResetCountdown(info.ResetsAt.Value) + "重置");
+                card.Sub.Text = sub;
+            }
+            else
+            {
+                card.Pct.Text = "额度未取到";
+                card.Pct.ForeColor = Color.FromArgb(110, 110, 110);
+                card.BarFill.Width = 0;
+                card.Sub.Text = info.Error ?? "";
+            }
+            card.Pct.Left = card.Root.Width - 12 - card.Pct.Width;
+            if (_quotaTip != null)
+            {
+                string tip = QuotaTipText(account, info);
+                _quotaTip.SetToolTip(card.Root, tip);
+                _quotaTip.SetToolTip(card.Name, tip);
+                _quotaTip.SetToolTip(card.Pct, tip);
+                _quotaTip.SetToolTip(card.Sub, tip);
+            }
         }
 
         void RefreshAllQuotas()
@@ -2128,7 +2275,7 @@ namespace Muse
                             {
                                 _quotaBusy.Remove(account);
                                 _quotas[account] = info;
-                                UpdateQuotaButton(account);
+                                UpdateQuotaCard(account);
                                 MaybeQuotaHint();
                             });
                         });
@@ -2149,7 +2296,7 @@ namespace Muse
                 Error = error,
                 FetchedAt = DateTime.Now
             };
-            UpdateQuotaButton(account);
+            UpdateQuotaCard(account);
             QuotaLog(account, error);
         }
 
