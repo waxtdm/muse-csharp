@@ -343,9 +343,10 @@ namespace Muse
             _cacheTimer.Tick += delegate { CacheCheck(); };
             _cacheTimer.Start();
 
-            // 每 30 分钟探一次锁定地区内最快节点并切过去（框死：只在锁定地区内找）
+            // 按配置频率探锁定地区内最快节点并切过去（框死：只在锁定地区内找；
+            // 频率在代理设置里改，optimize_interval_min，没设置默认 30 分钟）
             _optTimer = new System.Windows.Forms.Timer();
-            _optTimer.Interval = 30 * 60 * 1000;
+            _optTimer.Interval = OptimizeIntervalMinutes() * 60 * 1000;
             _optTimer.Tick += delegate { OptimizeLine(); };
             _optTimer.Start();
 
@@ -1712,6 +1713,29 @@ namespace Muse
         // 只有区内最快节点比当前更快才切，当前已是最快就不动。
         // 底栏节点处双击走手动版（OptimizeLineManual）：同一引擎，但每种结果都给反馈，
         // 且不受 auto_failover 开关限制（手动指令优先），锁区铁律不变。
+        // 自动切最快线路频率（分钟）：配置里可改，没设置默认 30，钳 1–1440
+        internal int OptimizeIntervalMinutes()
+        {
+            int m = App.GetInt(_settings, "optimize_interval_min", 30);
+            if (m < 1) m = 1;
+            if (m > 1440) m = 1440;
+            return m;
+        }
+
+        // 配置改完立即按新频率重置巡检计时（不用等重启）
+        internal void ApplyOptimizeInterval()
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(delegate { ApplyOptimizeInterval(); }));
+                return;
+            }
+            if (_optTimer == null) return;
+            _optTimer.Stop();
+            _optTimer.Interval = OptimizeIntervalMinutes() * 60 * 1000;
+            _optTimer.Start();
+        }
+
         bool _optBusy = false;
         void OptimizeLine() { OptimizeLineCore(false); }
         internal void OptimizeLineManual() { OptimizeLineCore(true); }
@@ -1722,7 +1746,7 @@ namespace Muse
                 if (manual) ShowStatus("正在测速切换，稍等一下", 5000);
                 return;
             }
-            if (!manual && !App.GetBool(_settings, "auto_failover", true)) return;
+            if (!manual && !App.GetBool(_settings, "auto_optimize", true)) return;
             if (!App.CoreInUse)
             {
                 if (manual) ShowStatus("内置代理未启用，无法切换线路", 8000);

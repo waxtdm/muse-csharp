@@ -13,7 +13,8 @@ namespace Muse
     {
         readonly MainForm _main;
         readonly JObject _settings;
-        CheckBox _coreChk, _failChk, _localChk;
+        CheckBox _coreChk, _failChk, _localChk, _optChk;
+        NumericUpDown _optMin;
         Label _statusLabel, _hintLabel;
         ListBox _subsList;
         TextBox _nameEdit, _urlEdit;
@@ -74,7 +75,32 @@ namespace Muse
             _localChk.Text = "启用本地代理（自动识别系统代理/本机端口，内置代理用不了时兜底）";
             _localChk.AutoSize = true;
             _localChk.Checked = App.GetBool(_settings, "use_local_proxy", false);
-            App.AddRow(t, ref row, _localChk, 8);
+            App.AddRow(t, ref row, _localChk, 2);
+
+            var optRow = new FlowLayoutPanel();
+            optRow.AutoSize = true;
+            optRow.WrapContents = false;
+            _optChk = new CheckBox();
+            _optChk.Text = "自动切最快线路（只在锁定地区内找，绝不跨区），每";
+            _optChk.AutoSize = true;
+            _optChk.Checked = App.GetBool(_settings, "auto_optimize", true);
+            _optChk.Margin = new Padding(0, 3, 4, 0);
+            _optMin = new NumericUpDown();
+            _optMin.Minimum = 1;
+            _optMin.Maximum = 1440;
+            int optMin = App.GetInt(_settings, "optimize_interval_min", 30);
+            if (optMin < 1) optMin = 1;
+            if (optMin > 1440) optMin = 1440;
+            _optMin.Value = optMin;
+            _optMin.Width = 64;
+            Label optLbl = new Label();
+            optLbl.Text = "分钟测速切换一次（没设置默认 30）";
+            optLbl.AutoSize = true;
+            optLbl.Margin = new Padding(4, 4, 0, 0);
+            optRow.Controls.Add(_optChk);
+            optRow.Controls.Add(_optMin);
+            optRow.Controls.Add(optLbl);
+            App.AddRow(t, ref row, optRow, 8);
 
             _hintLabel = new Label();
             _hintLabel.AutoSize = true;
@@ -238,6 +264,8 @@ namespace Muse
             bool coreOn = _coreChk.Checked;
             bool failOn = _failChk.Checked;
             bool localOn = _localChk.Checked;
+            bool optOn = _optChk.Checked;
+            int optMin = (int)_optMin.Value;
             Task.Run(delegate ()
             {
                 try
@@ -268,6 +296,9 @@ namespace Muse
                     App.Set(_settings, "core_enabled", coreOn);
                     App.Set(_settings, "auto_failover", failOn);
                     App.Set(_settings, "use_local_proxy", localOn);
+                    App.Set(_settings, "auto_optimize", optOn);
+                    App.Set(_settings, "optimize_interval_min", optMin);
+                    _main.ApplyOptimizeInterval();
                     _settings["sub_urls"] = SubsArray();
                     App.Set(_settings, "sub_url", urls[0]);
                     App.SaveSettings(_settings);
@@ -323,6 +354,9 @@ namespace Muse
             App.Set(_settings, "core_enabled", _coreChk.Checked);
             App.Set(_settings, "auto_failover", _failChk.Checked);
             App.Set(_settings, "use_local_proxy", _localChk.Checked);
+            App.Set(_settings, "auto_optimize", _optChk.Checked);
+            App.Set(_settings, "optimize_interval_min", (int)_optMin.Value);
+            _main.ApplyOptimizeInterval();
             if (_urlEdit.Text.Trim().Length > 0) DoAddSub();
             _settings["sub_urls"] = SubsArray();
             if (_subEntries.Count > 0) App.Set(_settings, "sub_url", (string)_subEntries[0]["url"]);
