@@ -555,6 +555,7 @@ namespace Muse
             });
             AddBarButton("刷新", delegate { WebView2 v = CurrentView(); if (v != null) v.Reload(); });
             AddBarButton("主页", delegate { WebView2 v = CurrentView(); if (v != null) v.Source = new Uri("https://muse.ai"); });
+            AddBarButton("群聊", delegate { OpenGroupChat(); });
             BuildSideBar();
             UpdateLineLabel();
         }
@@ -658,6 +659,93 @@ namespace Muse
                 }
             }
             return account;
+        }
+
+        // 群聊（v42 增量模块）：以下为群聊窗口用的只读/设置接口，不动现有逻辑
+        GroupChatForm _groupChat;
+
+        void OpenGroupChat()
+        {
+            if (_groupChat == null || _groupChat.IsDisposed)
+                _groupChat = new GroupChatForm(this);
+            _groupChat.Show();
+            _groupChat.BringToFront();
+        }
+
+        internal List<string> GroupAccounts()
+        {
+            return new List<string>(_accounts);
+        }
+
+        internal int GroupQuotaRemaining(string account)
+        {
+            QuotaInfo info;
+            if (_quotas.TryGetValue(account, out info) && info != null && info.Error == null)
+            {
+                if (info.Unlimited) return 101;
+                if (info.Remaining.HasValue) return info.Remaining.Value;
+            }
+            return -1;
+        }
+
+        internal string GroupRole(string account)
+        {
+            JObject roles = _settings["group_roles"] as JObject;
+            if (roles == null) return "";
+            JToken t = roles[account];
+            return t != null && t.Type == JTokenType.String ? (string)t : "";
+        }
+
+        internal void SetGroupRole(string account, string role)
+        {
+            JObject roles = _settings["group_roles"] as JObject;
+            if (roles == null)
+            {
+                roles = new JObject();
+                _settings["group_roles"] = roles;
+            }
+            if (string.IsNullOrEmpty(role)) roles.Remove(account);
+            else roles[account] = role;
+            App.SaveSettings(_settings);
+        }
+
+        internal bool GroupRolesEnabled
+        {
+            get
+            {
+                JToken t = _settings["group_roles_enabled"];
+                return t != null && t.Type == JTokenType.Boolean && (bool)t;
+            }
+            set
+            {
+                _settings["group_roles_enabled"] = value;
+                App.SaveSettings(_settings);
+            }
+        }
+
+        // 群聊工位视图与主视图共用同一账号环境（同一登录态、同一代理参数）
+        internal async void GroupEnsureEnv(string account,
+            Action<CoreWebView2Environment> done)
+        {
+            CoreWebView2Environment env;
+            if (_envs.TryGetValue(account, out env) && env != null)
+            {
+                done(env);
+                return;
+            }
+            try
+            {
+                string folder = Path.Combine(App.DataRoot(), account);
+                Directory.CreateDirectory(folder);
+                var opts = new CoreWebView2EnvironmentOptions(_browserArgs);
+                env = await CoreWebView2Environment.CreateAsync(null, folder, opts);
+                _envs[account] = env;
+                done(env);
+            }
+            catch
+            {
+                done(null);
+            }
         }
 
         internal bool RenameAccountCore(string account, string newName)
@@ -819,12 +907,12 @@ namespace Muse
             SwitchTo(_accounts[0]);
         }
 
-        static string Prompt(string title, string label)
+        internal static string Prompt(string title, string label)
         {
             return Prompt(title, label, "");
         }
 
-        static string Prompt(string title, string label, string initial)
+        internal static string Prompt(string title, string label, string initial)
         {
             using (Form f = new Form())
             {
